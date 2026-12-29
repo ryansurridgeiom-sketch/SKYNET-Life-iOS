@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   compile:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -24,3 +24,4 @@ jobs:
           name: SKYNETLife-simulator
           path: build/Build/Products/Debug-iphonesimulator/SKYNETLife.app
           retention-days: 3
+
