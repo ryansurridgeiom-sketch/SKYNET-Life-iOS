@@ -9,14 +9,21 @@ targets:
     platform: iOS
     sources:
       - path: SKYNETLife
+        excludes:
+          - AdventurePage.swift
+          - ConnectedPages.swift
+          - FilesVaultSettings.swift
+          - NativePages.swift
+          - NativeSettings.swift
+          - WorkspaceData.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.skynetlife.ios
         INFOPLIST_KEY_CFBundleDisplayName: SKYNET Life
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        CURRENT_PROJECT_VERSION: 5
-        MARKETING_VERSION: "0.2.3"
+        CURRENT_PROJECT_VERSION: 6
+        MARKETING_VERSION: "0.2.4"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
