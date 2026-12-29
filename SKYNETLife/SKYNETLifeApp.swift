@@ -1,27 +1,32 @@
 import SwiftUI
 import Foundation
+import UIKit
 
 // Native SwiftUI client. No web view, no embedded browser, no TLS bypass.
 @main
 @MainActor
 struct SKYNETLifeApp: App {
     @StateObject private var model = Workspace()
+    @AppStorage("skynet-ios-light") private var lightMode = false
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(model)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(lightMode ? .light : .dark)
                 .tint(Theme.blue)
         }
     }
 }
 
 enum Theme {
-    static let bg = Color(red: 0.065, green: 0.085, blue: 0.12)
-    static let panel = Color(red: 0.095, green: 0.14, blue: 0.19)
-    static let blue = Color(red: 0.51, green: 0.79, blue: 0.94)
-    static let muted = Color(red: 0.62, green: 0.71, blue: 0.80)
-    static let gold = Color(red: 0.91, green: 0.76, blue: 0.48)
+    static func palette(_ dark: UIColor, _ light: UIColor) -> Color {
+        Color(uiColor: UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light })
+    }
+    static let bg = palette(UIColor(red:0.065,green:0.085,blue:0.12,alpha:1),UIColor(red:0.92,green:0.95,blue:0.97,alpha:1))
+    static let panel = palette(UIColor(red:0.095,green:0.14,blue:0.19,alpha:1),.white)
+    static let blue = palette(UIColor(red:0.51,green:0.79,blue:0.94,alpha:1),UIColor(red:0.09,green:0.39,blue:0.57,alpha:1))
+    static let muted = palette(UIColor(red:0.62,green:0.71,blue:0.80,alpha:1),UIColor(red:0.30,green:0.38,blue:0.46,alpha:1))
+    static let gold = palette(UIColor(red:0.91,green:0.76,blue:0.48,alpha:1),UIColor(red:0.57,green:0.35,blue:0.08,alpha:1))
 }
 
 struct Record: Identifiable {
@@ -35,7 +40,7 @@ struct Record: Identifiable {
 }
 
 enum APIError: LocalizedError {
-    case invalidAddress, invalidData, unauthorized, throttled, conflict, status(Int)
+    case invalidAddress, invalidData, unauthorized, throttled, conflict, status(Int), invalidChange(String)
     var errorDescription: String? {
         switch self {
         case .invalidAddress: return "Enter your trusted HTTPS Tailscale server address."
@@ -43,6 +48,7 @@ enum APIError: LocalizedError {
         case .unauthorized: return "Incorrect PIN or expired session. Unlock again."
         case .throttled: return "Too many attempts. Wait a minute before trying again."
         case .conflict: return "Another device changed your workspace. Refresh and try again."
+        case .invalidChange(let message): return message
         case .status(let code): return "The server returned HTTP \(code)."
         }
     }
@@ -57,8 +63,110 @@ final class Workspace: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var status = ""
     @Published private(set) var state: [String: Any] = [:]
-    @Published var address = "https://skynet.tail8c3316.ts.net"
+    @Published private(set) var address = UserDefaults.standard.string(forKey: "skynet-ios-server") ?? "https://skynet.tail8c3316.ts.net"
     private var revision = 0
+    private var snapshot: [String: Any] = [:]
+    @Published private(set) var online = false
+    @Published var notice = ""
+    @Published var serverStatus: [String: Any] = [:]
+    @Published var inventory: [String: Any] = [:]
+    @Published var fileStatus: [String: Any] = [:]
+    var canWrite: Bool { unlocked && !preview && !busy && online }
+    var vaultCipher: [String: Any]? { snapshot["vaultCipher"] as? [String: Any] }
+    var hasLegacyVault: Bool { !(snapshot["vaultItems"] as? [[String: Any]] ?? []).isEmpty }
+    func publish(_ payload: [String: Any], revision: Int) {
+        snapshot = payload
+        self.revision = revision
+        var visible = payload
+        visible.removeValue(forKey: "vaultItems")
+        visible.removeValue(forKey: "vaultCipher")
+        state = visible
+        online = true
+    }
+    func modify(_ change: (inout [String: Any]) throws -> Void) async -> Bool {
+        guard canWrite else { notice = "Connect and unlock before making changes."; return false }
+        busy = true; notice = ""; defer { busy = false }
+        do {
+            var candidate = snapshot
+            try change(&candidate)
+            guard ["next","tasks","notes","projects","events","habits","savedMeals","foods","money","vaultItems","layouts","dashboardTiles","financeTiles"].allSatisfy({ candidate[$0] != nil }) else { throw APIError.invalidData }
+            let reply = try await request("/api/state", payload: ["revision": revision, "state": candidate])
+            guard let newRevision = reply["revision"] as? Int else { throw APIError.invalidData }
+            publish(candidate, revision: newRevision); notice = "Saved to SKYNET"; return true
+        } catch APIError.conflict {
+            do { try await load() } catch { online = false }
+            notice = "Workspace changed on another device. Review the latest data and try again."
+        } catch APIError.unauthorized { clear(); status = "Session expired. Unlock again." }
+        catch { notice = error.localizedDescription; if error is URLError { online = false } }
+        return false
+    }
+    func fetch(_ path: String) async throws -> [String: Any] {
+        do { return try await request(path) }
+        catch APIError.unauthorized { clear(); status = "Session expired. Unlock again."; throw APIError.unauthorized }
+    }
+    func fileAction(_ action: String, _ payload: [String: Any]) async -> Bool {
+        guard canWrite else { return false }
+        busy = true; notice = ""; defer { busy = false }
+        do { _ = try await request("/api/project-files/" + action, payload: payload)
+            fileStatus = try await fetch("/api/project-files"); notice = "Files updated"; return true
+        } catch APIError.unauthorized { clear(); status = "Session expired. Unlock again." }
+        catch { notice = error.localizedDescription }
+        return false
+    }
+    func checkConnection() async {
+        guard unlocked && !preview && !busy else{return}
+        do{_ = try await fetch("/api/session");online=true}catch{online=false}
+    }
+    func refreshFiles() async {
+        guard unlocked && !preview else { return }
+        do { fileStatus = try await fetch("/api/project-files") } catch { notice = error.localizedDescription; fileStatus = [:] }
+    }
+    func refreshServer() async {
+        guard unlocked && !preview else { return }
+        do { serverStatus = try await fetch("/api/server-status") } catch { serverStatus = [:]; notice = error.localizedDescription }
+        guard unlocked else { return }
+        do { inventory = try await fetch("/api/server-inventory") } catch { inventory = [:] }
+        await refreshFiles()
+    }
+    func transferFile(_ url: URL, key: String, folder: String) async -> Bool {
+        guard canWrite, let session, let endpoint else { return false }
+        busy = true; notice = ""; defer { busy = false }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0, size <= 100*1024*1024 else { throw APIError.invalidChange("Choose a file up to 100 MiB.") }
+            guard let target = URL(string:"/api/project-files/upload",relativeTo:endpoint)?.absoluteURL else { throw APIError.invalidAddress }
+            var req = URLRequest(url:target); req.httpMethod = "POST"; req.timeoutInterval = 120
+            req.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+            req.setValue(endpoint.absoluteString,forHTTPHeaderField:"Origin")
+            req.setValue("1",forHTTPHeaderField:"X-Skynet"); req.setValue(key,forHTTPHeaderField:"X-Project-Key")
+            let allowed = CharacterSet(charactersIn:"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+            req.setValue(url.lastPathComponent.addingPercentEncoding(withAllowedCharacters:allowed),forHTTPHeaderField:"X-File-Name")
+            req.setValue(folder.addingPercentEncoding(withAllowedCharacters:allowed),forHTTPHeaderField:"X-Project-Folder")
+            req.setValue(String(size),forHTTPHeaderField:"Content-Length")
+            let (_, response) = try await session.upload(for:req,fromFile:url)
+            guard let http = response as? HTTPURLResponse else { throw APIError.invalidData }
+            guard http.statusCode == 201 else { throw APIError.status(http.statusCode) }
+            fileStatus = try await fetch("/api/project-files"); notice = "File uploaded"; return true
+        } catch { notice = error.localizedDescription; return false }
+    }
+    func downloadFile(id: String, name: String) async -> URL? {
+        guard !preview, unlocked, let session, let endpoint, id.range(of:"^[a-f0-9]{32}$",options:.regularExpression) != nil,
+              let target = URL(string:"/api/project-files/download/"+id,relativeTo:endpoint)?.absoluteURL else { return nil }
+        do {
+            let (temp,response) = try await session.download(from:target)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw APIError.invalidData }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            let safe = URL(fileURLWithPath:name).lastPathComponent
+            guard safe != ".", safe != "..", !safe.isEmpty else { throw APIError.invalidData }
+            let dest = dir.appendingPathComponent(safe)
+            try FileManager.default.moveItem(at:temp,to:dest)
+            try FileManager.default.setAttributes([.protectionKey:FileProtectionType.complete],ofItemAtPath:dest.path)
+            return dest
+        } catch { notice = error.localizedDescription; return nil }
+    }
     private var endpoint: URL?
     private var session: URLSession?
     static let pages = ["Overview","Calendar","My Tasks","Projects","Notes","Habit Tracker","Food Diary","Finances","Password Vault","Server","Project Files","Settings"]
@@ -111,15 +219,25 @@ final class Workspace: ObservableObject {
     var foodCalories: Int { Int(todayFoods.reduce(0) { $0 + $1.number("kcal") }) }
     var financePrivate: Bool { state["financePrivate"] as? Bool ?? false }
 
-    private func configure() throws {
-        guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+    private func validatedAddress(_ value: String) throws -> URL {
+        guard let parts = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
               parts.scheme == "https", let host = parts.host, host.hasSuffix(".ts.net"),
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               parts.port == nil, parts.path.isEmpty || parts.path == "/"
         else { throw APIError.invalidAddress }
         var clean = parts; clean.path = ""
         guard let url = clean.url else { throw APIError.invalidAddress }
-        endpoint = url
+        return url
+    }
+    func saveAddress(_ value: String) throws {
+        guard !unlocked && !busy else { throw APIError.invalidChange("Lock the workspace before changing its server.") }
+        let url = try validatedAddress(value)
+        address = url.absoluteString
+        UserDefaults.standard.set(address, forKey: "skynet-ios-server")
+        status = ""
+    }
+    private func configure() throws {
+        endpoint = try validatedAddress(address)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.urlCache = nil
@@ -167,26 +285,21 @@ final class Workspace: ObservableObject {
     private func load() async throws {
         let data = try await request("/api/state")
         guard let rev = data["revision"] as? Int, let payload = data["state"] as? [String: Any] else { throw APIError.invalidData }
-        revision = rev
-        // Keep a read-only presentation subset. Never expose vault material.
-        var safe = payload
-        safe.removeValue(forKey: "vaultItems")
-        safe.removeValue(forKey: "vaultCipher")
-        state = safe
+        publish(payload, revision: rev)
     }
     func refresh() async {
         guard unlocked && !preview && !busy else { return }
         busy = true; defer { busy = false }
         do { try await load(); status = "Connected to SKYNET" }
         catch APIError.unauthorized { clear(); status = "Session expired. Unlock again." }
-        catch { status = error.localizedDescription }
+        catch { online = false; status = error.localizedDescription }
     }
     func lock() async {
         if unlocked && !preview { _ = try? await request("/logout", payload: [:]) }
         clear(); status = ""
     }
     private func clear() {
-        unlocked = false; preview = false; state = [:]; revision = 0
+        unlocked = false; preview = false; state = [:]; revision = 0; snapshot = [:]; online = false; notice = ""; fileStatus = [:]; inventory = [:]; serverStatus = [:]
         session?.invalidateAndCancel(); session = nil; endpoint = nil
     }
     // Demo is deliberately not linked to the server or a real workspace.
@@ -230,35 +343,128 @@ struct RootView: View {
     }
 }
 
+// Runs a user-created Apple Shortcut. Never assumes VPN state from server reachability.
+struct VPNButton: View {
+    @Environment(\.openURL) private var openURL
+    @State private var unavailable = false
+    var body: some View {
+        Button {
+            var url = URLComponents()
+            url.scheme = "shortcuts"
+            url.host = "run-shortcut"
+            url.queryItems = [URLQueryItem(name: "name", value: "SKYNET VPN")]
+            if let target = url.url {
+                openURL(target) { accepted in if !accepted { unavailable = true } }
+            }
+        } label: {
+            Label("VPN", systemImage: "shield.lefthalf.filled")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 9).frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Theme.blue)
+        .accessibilityLabel("Toggle Tailscale VPN with Shortcuts")
+        .alert("VPN shortcut unavailable", isPresented: $unavailable) {
+            Button("Open Shortcuts") {
+                if let url = URL(string: "shortcuts://") { openURL(url) }
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Create a shortcut named SKYNET VPN with the Tailscale Toggle action. See Connection settings for setup.")
+        }
+    }
+}
+
+struct VPNSetupInstructions: View {
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tailscale VPN").font(.headline)
+            Text("Set up once: in Shortcuts create a shortcut named SKYNET VPN, add Tailscale’s Toggle action, and save it. The VPN button runs that shortcut. Return to SKYNET Life afterwards.")
+                .font(.footnote).foregroundStyle(Theme.muted)
+            Button { if let url = URL(string: "shortcuts://") { openURL(url) } } label: {
+                Label("Open Shortcuts", systemImage: "arrow.up.right.square")
+            }
+            Text("The online dot indicates server reachability, not VPN status. If you disconnect, the workspace may be unavailable until you reconnect.")
+                .font(.caption).foregroundStyle(Theme.muted)
+        }
+    }
+}
+
+struct ConnectionSettingsView: View {
+    @EnvironmentObject var model: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = ""
+    @State private var error = ""
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Server address").font(.headline)
+                        TextField("Trusted HTTPS Tailscale address", text: $address)
+                            .textFieldStyle(.roundedBorder).keyboardType(.URL)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text("Only trusted HTTPS .ts.net addresses are supported.")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                        if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(.orange) }
+                        Button("Save address") {
+                            do { try model.saveAddress(address); dismiss() }
+                            catch { self.error = error.localizedDescription }
+                        }.buttonStyle(.borderedProminent).disabled(model.busy || model.unlocked)
+                    }.skyCard()
+                    VPNSetupInstructions().skyCard()
+                }.padding(16)
+            }.background(Theme.bg).navigationTitle("Connection settings")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }.onAppear { address = model.address }
+    }
+}
+
 struct LoginView: View {
     @EnvironmentObject var model: Workspace
     @State private var pin = ""
+    @State private var connectionSettings = false
+    @AppStorage("skynet-ios-light") private var lightMode = false
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Image(systemName: "hexagon").font(.system(size: 45, weight: .medium)).foregroundStyle(Theme.blue)
-                Text("SKYNET").font(.system(size: 30, weight: .semibold, design: .monospaced)).tracking(5)
-                Text("LIFE").font(.headline).tracking(6).foregroundStyle(Theme.blue)
-                Text("Your private workspace").font(.title3).bold()
-                Text("Connect with Tailscale and unlock your server.").foregroundStyle(Theme.muted)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("SERVER").font(.caption).foregroundStyle(Theme.muted)
-                    TextField("Trusted HTTPS address", text: $model.address).textFieldStyle(.roundedBorder)
-                        .keyboardType(.URL).autocapitalization(.none).autocorrectionDisabled()
-                    Text("PIN").font(.caption).foregroundStyle(Theme.muted)
-                    SecureField("Workspace PIN", text: $pin).textFieldStyle(.roundedBorder).keyboardType(.numberPad)
-                    Button {
-                        let input = pin; pin = ""
-                        Task { await model.login(pin: input) }
-                    } label: {
-                        HStack { Spacer(); if model.busy { ProgressView() } else { Text("Unlock").bold() }; Spacer() }.padding(8)
-                    }.buttonStyle(.borderedProminent).disabled(model.busy || pin.count < 8)
-                    if !model.status.isEmpty { Text(model.status).font(.footnote).foregroundStyle(.orange) }
-                }.skyCard()
-                Button("Explore with demo data") { pin = ""; model.sample() }.buttonStyle(.bordered).disabled(model.busy)
-                Text("Native iOS preview · read-only connection").font(.caption).foregroundStyle(Theme.muted)
-            }.padding(24).frame(maxWidth: 460)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hexagon").font(.system(size: 36, weight: .medium)).foregroundStyle(Theme.blue)
+                        Spacer()
+                        VPNButton().disabled(model.busy)
+                        Button { lightMode.toggle() } label: { Image(systemName: lightMode ? "moon" : "sun.max").frame(width:44,height:44) }.accessibilityLabel("Change theme")
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("SKYNET").font(.system(size: 30, weight: .semibold, design: .monospaced)).tracking(5)
+                        Text("LIFE").font(.headline).tracking(6).foregroundStyle(Theme.blue)
+                    }
+                    Text("Your private workspace").font(.title3).bold()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("PIN").font(.caption).foregroundStyle(Theme.muted)
+                        SecureField("Workspace PIN", text: $pin).textFieldStyle(.roundedBorder).keyboardType(.numberPad)
+                        Button {
+                            let input = pin; pin = ""
+                            Task { await model.login(pin: input) }
+                        } label: {
+                            HStack { Spacer(); if model.busy { ProgressView() } else { Text("Unlock").bold() }; Spacer() }.padding(8)
+                        }.buttonStyle(.borderedProminent).disabled(model.busy || pin.count < 8)
+                        if !model.status.isEmpty { Text(model.status).font(.footnote).foregroundStyle(.orange) }
+                    }.skyCard()
+                    Button("Explore with demo data") { pin = ""; model.sample() }.buttonStyle(.bordered).disabled(model.busy)
+                }.padding(24).frame(maxWidth: 460)
+            }
+            HStack {
+                Spacer()
+                Button { connectionSettings = true } label: {
+                    Label("Connection settings", systemImage: "gearshape")
+                        .font(.footnote).frame(minHeight: 44)
+                }.disabled(model.busy)
+            }.padding(.horizontal, 24)
         }.frame(maxWidth: .infinity).background(Theme.bg.ignoresSafeArea())
+        .sheet(isPresented: $connectionSettings) { ConnectionSettingsView() }
     }
 }
 
@@ -274,23 +480,28 @@ struct WorkspaceView: View {
     @Environment(\.scenePhase) var phase
     @State private var selected = "Overview"
     @State private var more = false
-    var shortcuts: [String] { Array(model.visiblePages.filter { $0 != "Project Files" }.prefix(4)) }
+    @AppStorage("skynet-ios-light") private var lightMode = false
+    var shortcuts: [String] { Array(["Overview","Server","Habit Tracker","Food Diary"].filter { model.visiblePages.contains($0) }) }
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "hexagon").foregroundStyle(Theme.blue)
-                Text("SKYNET").font(.system(.headline, design: .monospaced)).tracking(2)
-                Text("LIFE").font(.caption).tracking(2).foregroundStyle(Theme.blue)
-                Spacer()
-                Button { Task { await model.lock() } } label: { Image(systemName: "lock").frame(width:44,height:44) }.accessibilityLabel("Lock")
+                Text("SKYNET").font(.system(.headline, design: .monospaced)).tracking(1).lineLimit(1)
+                Text("LIFE").font(.caption).tracking(1).foregroundStyle(Theme.blue)
+                Circle().fill(model.preview ? Color.gray : model.online ? Color.green : Color.orange).frame(width:8,height:8)
+                    .accessibilityLabel(model.preview ? "Demo" : model.online ? "Online" : "Offline")
+                Spacer(minLength: 0)
+                VPNButton().disabled(model.busy)
+                Button { lightMode.toggle() } label: { Image(systemName: lightMode ? "moon" : "sun.max").frame(width:36,height:44) }.accessibilityLabel("Change theme")
+                Button { Task { await model.lock() } } label: { Image(systemName: "lock").frame(width:44,height:44) }.accessibilityLabel("Lock").disabled(model.busy)
             }.padding(.horizontal, 15)
             Divider()
             NavigationStack {
                 PageView(page: selected, select: { selected = $0 })
                     .id(selected)
-                    .navigationTitle(selected)
+                    .navigationTitle(selected == "Overview" ? "" : selected)
                     .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }.disabled(model.preview || model.busy).accessibilityLabel("Refresh") } }
+                    .toolbar(selected == "Overview" ? .hidden : .visible, for: .navigationBar)
             }
             Divider()
             HStack(spacing: 2) {
@@ -317,7 +528,8 @@ struct WorkspaceView: View {
                 }.navigationTitle("Workspace").toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { more = false } } }
             }.presentationDetents([.medium,.large])
         }
-        .onAppear { if !model.visiblePages.contains(selected) { selected = model.visiblePages.first ?? "Overview" } }
+        .onAppear { let start = (model.state["prefs"] as? [String:Any])?["startPage"] as? String ?? "Overview"; selected = model.visiblePages.contains(start) ? start : model.visiblePages.first ?? "Overview" }
+        .task { while !Task.isCancelled && model.unlocked { if phase == .active { await model.checkConnection() }; do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break } } }
         .onChange(of: phase) { _, next in
             if next == .active { Task { await model.refresh() } }
         }
@@ -334,165 +546,3 @@ struct WorkspaceView: View {
     }
 }
 
-struct PageView: View {
-    @EnvironmentObject var model: Workspace
-    let page: String
-    let select: (String) -> Void
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if !model.status.isEmpty { Text(model.status).font(.caption).foregroundStyle(Theme.muted) }
-                switch page {
-                case "Overview": overview
-                case "Habit Tracker": habits
-                case "My Tasks": list("tasks")
-                case "Projects": list("projects")
-                case "Notes": list("notes")
-                case "Calendar": list("events")
-                case "Food Diary": food
-                case "Finances":
-                    if model.financePrivate { unavailable("Finance privacy mode is on.") }
-                    else { unavailable("Finance features are planned for a later native build. Use the existing desktop app for now.") }
-                case "Password Vault": unavailable("Native vault unlocking is not implemented. Your existing vault is unchanged.")
-                case "Server": unavailable("Detailed server inventory is planned for the next build.")
-                case "Project Files": unavailable("Native file transfers are planned for a later build.")
-                case "Settings": unavailable("Your desktop navigation order and hidden tabs are read from SKYNET. Editing settings will arrive in a later build.")
-                default: unavailable("Coming later.")
-                }
-            }.padding(14)
-        }.background(Theme.bg).refreshable { await model.refresh() }
-    }
-    var overview: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(model.profile).font(.title2.bold())
-            Text(model.today).font(.subheadline).foregroundStyle(Theme.muted)
-            let due = model.todaysHabits
-            let completed = due.filter(model.habitDone).count
-            Button { select("Habit Tracker") } label: {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("Today's habits", systemImage: "checklist").font(.headline).foregroundStyle(Theme.blue)
-                    Text("\(completed) / \(due.count)").font(.system(size: 30, weight: .semibold, design: .rounded))
-                    ProgressView(value: Double(completed), total: Double(max(1,due.count))).tint(Theme.blue)
-                    ForEach(due.prefix(3)) { h in
-                        Label(h.name, systemImage: model.habitDone(h) ? "checkmark.circle.fill" : "circle").font(.subheadline)
-                    }
-                }.skyCard()
-            }.buttonStyle(.plain)
-            LazyVGrid(columns: [GridItem(.flexible()),GridItem(.flexible())], spacing: 10) {
-                tile("My Tasks", "\(model.records("tasks").filter { !$0.flag("done") }.count)", "open")
-                tile("Food Diary", "\(model.foodCalories)", "kcal logged")
-                tile("Projects", "\(model.records("projects").count)", "projects")
-                tile("Notes", "\(model.records("notes").count)", "notes")
-                tile("Calendar", "\(model.records("events").filter {$0.text("date") == model.today}.count)", "events today")
-                tile("Habit Tracker", "\(due.count)", "due today")
-            }
-        }
-    }
-    func tile(_ page: String, _ metric: String, _ subtitle: String) -> some View {
-        Button { select(page) } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Label(short(page), systemImage: symbol(page)).font(.caption.weight(.medium)).foregroundStyle(Theme.blue)
-                Text(metric).font(.system(size: 27, weight: .semibold, design: .rounded))
-                Text(subtitle).font(.caption).foregroundStyle(Theme.muted)
-            }.skyCard()
-        }.buttonStyle(.plain)
-    }
-    var habits: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(["Daily","Selected days","Weekly","Monthly"], id: \.self) { freq in
-                let rows = model.records("habits").filter { $0.text("freq") == freq }
-                if !rows.isEmpty {
-                    Text(freq).font(.headline)
-                    VStack(spacing: 0) {
-                        ForEach(rows) { h in
-                            HStack(spacing: 12) {
-                                Image(systemName: model.habitDone(h) ? "checkmark.circle.fill" : "circle")
-                                    .font(.title2).foregroundStyle(model.habitDone(h) ? .green : Theme.muted)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(h.name).font(.subheadline.bold())
-                                    Text([h.text("cat"),h.text("time")].filter {!$0.isEmpty}.joined(separator:" · ")).font(.caption).foregroundStyle(Theme.muted)
-                                }
-                                Spacer()
-                                Text(model.habitKey(h) == nil ? "Rest" : model.habitDone(h) ? "Done" : "Pending").font(.caption).foregroundStyle(Theme.muted)
-                            }.padding(.vertical, 10)
-                            if h.id != rows.last?.id { Divider() }
-                        }
-                    }.skyCard()
-                }
-            }
-            if model.records("habits").isEmpty { unavailable("No habits yet.") }
-        }
-    }
-    func list(_ key: String) -> some View {
-        VStack(spacing: 8) {
-            ForEach(model.records(key)) { record in
-                NavigationLink {
-                    RecordDetail(record: record, key: key)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: key == "tasks" ? (record.flag("done") ? "checkmark.circle.fill" : "circle") : symbol(page))
-                            .font(.title3).foregroundStyle(Theme.blue)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(record.name).font(.headline)
-                            Text([record.text("cat"),record.text("date")].filter {!$0.isEmpty}.joined(separator:" · ")).font(.caption).foregroundStyle(Theme.muted)
-                            if key == "projects" || key == "tasks" {
-                                let steps = record.rows("steps")
-                                if !steps.isEmpty { ProgressView(value: Double(steps.filter {$0.flag("done")}.count), total: Double(steps.count)) }
-                            }
-                        }
-                        Spacer()
-                        if record.flag("urgent") { Image(systemName:"flag.fill").foregroundStyle(.orange) }
-                        Image(systemName:"chevron.right").font(.caption).foregroundStyle(Theme.muted)
-                    }.skyCard()
-                }.buttonStyle(.plain)
-            }
-            if model.records(key).isEmpty { unavailable("No records yet.") }
-        }
-    }
-    var food: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading,spacing:8) {
-                Text("Today").font(.headline)
-                Text("\(model.foodCalories) kcal").font(.largeTitle.bold())
-                let goal = (model.state["goal"] as? NSNumber)?.doubleValue ?? 0
-                if goal > 0 { ProgressView(value:min(Double(model.foodCalories),goal),total:goal); Text("Personal goal: \(Int(goal)) kcal").font(.caption).foregroundStyle(Theme.muted) }
-            }.skyCard()
-            ForEach((model.state["meals"] as? [String] ?? ["Breakfast","Dinner","Tea","Snacks"]), id: \.self) { meal in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(meal).font(.headline)
-                    let entries = model.todayFoods.filter { $0.text("meal") == meal }
-                    if entries.isEmpty { Text("No entries").font(.caption).foregroundStyle(Theme.muted) }
-                    ForEach(entries) { f in
-                        HStack { Text(f.name); Spacer(); Text("\(Int(f.number("kcal"))) kcal").foregroundStyle(Theme.muted) }.font(.subheadline)
-                    }
-                }.skyCard()
-            }
-        }
-    }
-    func unavailable(_ message: String) -> some View {
-        Text(message).foregroundStyle(Theme.muted).skyCard()
-    }
-}
-
-struct RecordDetail: View {
-    let record: Record
-    let key: String
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(record.text("cat")).foregroundStyle(Theme.blue).font(.caption)
-                if !record.text("body").isEmpty { Text(record.text("body")).textSelection(.enabled).skyCard() }
-                if !record.text("date").isEmpty { Label(record.text("date"), systemImage:"calendar").skyCard() }
-                ForEach(Array(record.rows("steps").enumerated()), id: \.offset) { _, step in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label(step.name,systemImage: step.flag("done") ? "checkmark.circle.fill" : "circle").font(.headline)
-                        if !step.text("instructions").isEmpty { Text(step.text("instructions")).font(.subheadline).foregroundStyle(Theme.muted) }
-                        ForEach(Array(step.rows("substeps").enumerated()), id: \.offset) { _, sub in
-                            Label(sub.name, systemImage:sub.flag("done") ? "checkmark.circle.fill" : "circle").font(.subheadline).padding(.leading,12)
-                        }
-                    }.skyCard()
-                }
-            }.padding(14)
-        }.background(Theme.bg).navigationTitle(record.name).navigationBarTitleDisplayMode(.inline)
-    }
-}
