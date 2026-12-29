@@ -1,6 +1,6 @@
 workflows:
   ios-simulator:
-    name: SKYNET Life iOS
+    name: SKYNET Life iOS Preview
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
@@ -13,5 +13,19 @@ workflows:
       - name: Build SKYNET Life
         script: |
           xcodebuild -project SKYNETLife.xcodeproj -scheme SKYNETLife -configuration Debug -sdk iphonesimulator -destination "generic/platform=iOS Simulator" -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Capture iPhone screenshots
+        script: |
+          mkdir -p screenshots
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c "import json,sys; print(next(d['udid'] for ds in json.load(sys.stdin)['devices'].values() for d in ds if d['name'].startswith('iPhone')))")
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl install "$DEVICE" build/Build/Products/Debug-iphonesimulator/SKYNETLife.app
+          xcrun simctl launch "$DEVICE" net.skynetlife.ios
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot screenshots/01-login.png
+          xcrun simctl terminate "$DEVICE" net.skynetlife.ios
+          xcrun simctl launch "$DEVICE" net.skynetlife.ios --skynet-demo
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot screenshots/02-overview.png
     artifacts:
       - build/Build/Products/Debug-iphonesimulator/*.app
+      - screenshots/*.png
