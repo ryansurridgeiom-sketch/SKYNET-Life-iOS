@@ -6,11 +6,18 @@ struct PageView: View {
     let page:String
     let select:(String)->Void
     @State private var showHabits = false
+    @AppStorage("skynet-ios-home-tiles") private var homeTiles="Food Diary|My Tasks|Projects|Notes|Calendar|Server"
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:12) {
                 if model.preview { Label("Demo · no server writes",systemImage:"info.circle").font(.caption).foregroundStyle(Theme.muted) }
                 else if !model.online { Label("Offline · pull down to reconnect",systemImage:"wifi.slash").foregroundStyle(.orange).font(.caption) }
+                if model.needsRefresh {
+                    HStack {
+                        Text("Changes on another device").font(.footnote).foregroundStyle(.orange)
+                        Spacer(); Button("Refresh"){Task{await model.refresh()}}.disabled(model.busy)
+                    }.skyCard()
+                }
                 if !model.notice.isEmpty { Text(model.notice).font(.footnote).foregroundStyle(Theme.muted) }
                 switch page {
                 case "Overview": home
@@ -42,12 +49,20 @@ struct PageView: View {
                 }.font(.subheadline)
             }.skyCard()
             LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:10) {
-                tile("Food Diary","\(model.foodCalories) kcal","Today")
-                tile("My Tasks","\(model.records("tasks").filter{!$0.flag("done")}.count) open","")
-                tile("Projects","\(model.records("projects").count)","")
-                tile("Notes","\(model.records("notes").count)","")
-                tile("Calendar","\(model.records("events").filter{DataRules.eventOccurs($0,model.today)}.count)","Today")
-                tile("Server",model.preview ? "Demo" : model.online ? "Online":"Offline","")
+                ForEach(NativeDashboardOptions.pages.filter{homeTiles.split(separator:"|").contains(Substring($0)) && model.visiblePages.contains($0)},id:\.self){page in
+                    switch page {
+                    case "Food Diary": tile(page,"\(model.foodCalories) kcal","Today")
+                    case "My Tasks": tile(page,"\(model.records("tasks").filter{!$0.flag("done")}.count) open","")
+                    case "Projects": tile(page,"\(model.records("projects").count)","")
+                    case "Notes": tile(page,"\(model.records("notes").count)","")
+                    case "Calendar": tile(page,"\(model.records("events").filter{DataRules.eventOccurs($0,model.today)}.count)","Today")
+                    case "Server": tile(page,model.online ? "Online":"Offline","")
+                    case "Finances": tile(page,model.financePrivate ? "Private":"Open","")
+                    case "Project Files": tile(page,"Browse","")
+                    case "Password Vault": tile(page,"Locked","")
+                    default: EmptyView()
+                    }
+                }
             }
         }
     }
@@ -71,26 +86,32 @@ struct HabitsPage:View{
     @State private var date=Date()
     @State private var editing:EditorRequest?
     @State private var frequency="All"
+    @State private var archiveTarget:Record?
     @State private var category="All"
     var day:String{DataRules.day(date)}
+    var historyCount:Int{let n=Int(model.preference("historyPeriods","7")) ?? 7;return [7,14,30].contains(n) ? n:7}
     var body:some View{
         if model.preference("showXP","Yes") != "No" { XPCard(); AdventurePage() }
         HStack{DatePicker("History",selection:$date,in:...Date(),displayedComponents:.date);Button{editing=EditorRequest(key:"habits")}label:{Image(systemName:"plus.circle.fill").font(.title2)}.disabled(!model.canWrite)}
-        Picker("Frequency",selection:$frequency){ForEach(["All","Daily","Selected days","Weekly","Monthly"],id:\.self){Text($0)}}.pickerStyle(.menu)
-        Picker("Category",selection:$category){ForEach(["All"]+model.strings("hcats",fallback:["Health","Home","Personal"]),id:\.self){Text($0)}}
+        HStack{Text("Frequency").foregroundStyle(Theme.muted);Spacer();Picker("Frequency",selection:$frequency){ForEach(["All","Daily","Selected days","Weekly","Monthly"],id:\.self){Text($0)}}.pickerStyle(.menu)}
+        HStack{Text("Category").foregroundStyle(Theme.muted);Spacer();Picker("Category",selection:$category){ForEach(["All"]+model.strings("hcats",fallback:["Health","Home","Personal"]),id:\.self){Text($0)}}}
         ForEach(model.records("habits").filter{(frequency=="All" || $0.text("freq")==frequency) && (category=="All" || ($0.raw["categories"] as? [String] ?? [$0.text("cat")]).contains(category))}){h in
             VStack(alignment:.leading,spacing:9){
                 HStack{
                     Button {Task{await model.toggleHabit(h.id,day:day)}}label:{Image(systemName:DataRules.checked(h.raw,day) ? "checkmark.circle.fill":"circle").font(.title2)}.disabled(!model.canWrite || !DataRules.scheduled(h.raw,day))
                     VStack(alignment:.leading){Text(h.name).font(.headline);Text(h.text("freq")+" · "+h.text("cat")).font(.caption).foregroundStyle(Theme.muted)}
                     Spacer()
-                    Button{editing=EditorRequest(key:"habits",recordID:h.id)}label:{Image(systemName:"pencil")}.disabled(!model.canWrite)
+                    Menu{Button("Edit"){editing=EditorRequest(key:"habits",recordID:h.id)};Button("Archive",role:.destructive){archiveTarget=h}}label:{Image(systemName:"ellipsis.circle")}.disabled(!model.canWrite)
                 }
-                HStack{ForEach((0..<7).reversed(),id:\.self){offset in let d=DataRules.shift(day,-offset); Button{Task{await model.toggleHabit(h.id,day:d)}}label:{VStack{Text(String(d.suffix(2)));Image(systemName:DataRules.checked(h.raw,d) ? "checkmark.circle.fill":"circle")}.font(.caption).frame(maxWidth:.infinity)}.disabled(!model.canWrite || !DataRules.scheduled(h.raw,d))}}
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:3),count:7),spacing:9){ForEach((0..<historyCount).reversed(),id:\.self){offset in let d=DataRules.shift(day,-offset); Button{Task{await model.toggleHabit(h.id,day:d)}}label:{VStack{Text(String(d.suffix(2)));Image(systemName:DataRules.checked(h.raw,d) ? "checkmark.circle.fill":"circle")}.font(.caption).frame(maxWidth:.infinity)}.disabled(!model.canWrite || !DataRules.scheduled(h.raw,d))}}
                 Text("\(DataRules.habitXP(h.raw,today:model.today,reset:model.state["adventureReset"] as? Object)) XP").font(.caption).foregroundStyle(Theme.gold)
             }.skyCard()
         }
+        ArchivedRecordsPanel(key:"habits")
         Color.clear.frame(height:1).sheet(item:$editing){ req in RecordEditor(request:req) }
+            .confirmationDialog("Archive habit?",isPresented:Binding(get:{archiveTarget != nil},set:{if !$0{archiveTarget=nil}}),titleVisibility:.visible){
+                Button("Archive",role:.destructive){if let r=archiveTarget{Task{_ = await model.modify{s in try DataRules.archive(&s,key:"habits",id:r.id,date:model.today)}}};archiveTarget=nil}
+            }
     }
 }
 struct EditorRequest:Identifiable{
@@ -125,6 +146,7 @@ struct RecordEditor:View{
     @State private var categories:Set<String>=[]
     @State private var error=""
     @State private var ready=false
+    @State private var openedRevision:Int?
     var key:String{request.key}
     var options:[String]{
         switch key{
@@ -138,19 +160,29 @@ struct RecordEditor:View{
         }
     }
     func load(){
-        guard !ready else{return};ready=true
+        guard !ready else{return};ready=true;openedRevision=model.currentRevision
         var r=request.defaults
         if let id=request.recordID,let old=model.record(key,id){r=old.raw}
         let x=Record(raw:r)
         name=x.name;bodyText=x.text(key=="money" ? "note":"body")
-        category=x.text("cat").isEmpty ? (options.first ?? ""):x.text("cat")
+        let defaultCategory: String
+        switch key{
+        case "tasks": defaultCategory=model.state["taskDefault"] as? String ?? ""
+        case "notes": defaultCategory=model.state["noteDefault"] as? String ?? ""
+        case "projects": defaultCategory=model.preference("projectCategory","Home")
+        case "habits": defaultCategory=model.preference("habitCategory","Health")
+        case "events": defaultCategory=model.preference("calendarCategory","Personal")
+        case "money": defaultCategory=model.preference("financeCategory","Other")
+        default: defaultCategory=""
+        }
+        category=x.text("cat").isEmpty ? (options.contains(defaultCategory) ? defaultCategory : options.first ?? ""):x.text("cat")
         categories=Set(r["categories"] as? [String] ?? [category])
         kind=x.text("type").isEmpty ? (key=="money" ? model.preference("financeType","Expense"):model.preference("calendarType","Event")):x.text("type")
         frequency=x.text("freq").isEmpty ? (model.state["habitDefault"] as? String ?? "Daily"):x.text("freq");time=x.text("time").isEmpty ? "Anytime":x.text("time")
         days=Set(r["days"] as? [String] ?? [])
-        repeatMode=x.text("repeat").isEmpty ? (key=="money" ? "Never":"One-off"):x.text("repeat")
+        repeatMode=x.text("repeat").isEmpty ? (key=="money" ? model.preference("financeRepeat","Monthly"):"One-off"):x.text("repeat")
         meal=x.text("meal").isEmpty ? "Breakfast":x.text("meal")
-        day=DataRules.date(x.text("date")) ?? Date();urgent=x.flag("urgent");paid=x.flag("paid");end=x.text("end");payDay=(r["payDay"] as? Int) ?? DataRules.calendar.component(.day,from:day)
+        day=DataRules.date(x.text("date")) ?? Date();urgent=r["urgent"] as? Bool ?? (key=="tasks" && request.recordID==nil && model.preference("taskPriority","Normal")=="Urgent");paid=FinanceRules.payment(x,x.text("date")) != nil;end=x.text("end");payDay=(r["payDay"] as? Int) ?? DataRules.calendar.component(.day,from:day)
         func field(_ k:String)->String{(r[k] as? NSNumber)?.stringValue ?? ""}
         amount=field("amount");kcal=field("kcal");protein=field("protein");carbs=field("carbs");fat=field("fat");fibre=field("fibre")
     }
@@ -161,7 +193,7 @@ struct RecordEditor:View{
                     if !options.isEmpty && key != "habits"{Picker("Category",selection:$category){ForEach(options,id:\.self){Text($0)}}}
                     if key=="tasks"{Toggle("Urgent",isOn:$urgent)}
                     if ["notes","projects","money"].contains(key){TextEditor(text:$bodyText).frame(minHeight:100)}
-                    if ["events","foods","money"].contains(key){DatePicker("Date",selection:$day,displayedComponents:.date)}
+                    if ["events","foods","money","countdowns"].contains(key){DatePicker("Date",selection:$day,displayedComponents:.date)}
                 }
                 if key=="habits"{
                     Section("Schedule"){
@@ -193,8 +225,9 @@ struct RecordEditor:View{
         }
     }
     func save() async{
+        guard openedRevision==model.currentRevision else{error="Workspace changed. Reopen this editor with the latest data.";return}
         let title=name.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !title.isEmpty,title.count<=300 else{error="Enter a name.";return}
+        guard !title.isEmpty,title.count<=(key=="countdowns" ? 100:300) else{error="Enter a name.";return}
         let date=DataRules.day(day)
         let old=request.recordID.flatMap{model.record(key,$0)}?.raw ?? [:]
         var fields:Object=["name":title]
@@ -211,6 +244,7 @@ struct RecordEditor:View{
             if let previous=old["freq"] as? String,previous != frequency{
                 var history=old["historyByFreq"] as? [String:[String:Bool]] ?? [:];history[previous]=old["checks"] as? [String:Bool] ?? [:];fields["checks"]=history.removeValue(forKey:frequency) ?? [:];fields["historyByFreq"]=history
             }else if request.recordID==nil{fields["checks"]=[String:Bool]()}
+        case "countdowns":fields["date"]=date
         case "events":fields["date"]=date;fields["type"]=kind;fields["repeat"]=kind=="Birthday" ? "Yearly":repeatMode
         case "foods":
             guard let calories=Double(kcal),calories.isFinite,calories>=0 else{error="Enter valid calories.";return}
@@ -224,12 +258,16 @@ struct RecordEditor:View{
             var payments=old["payments"] as? [String:Object] ?? [:]
             if old["paid"] as? Bool == true,let anchor=old["date"] as? String,payments[anchor]==nil{payments[anchor]=["paid":true,"amount":old["amount"] ?? value]}
             let recorded=payments.contains{ $0.value["paid"] as? Bool == true }
-            if recorded && (prior != repeatMode || old["type"] as? String != kind || (repeatMode != "Monthly" && old["date"] as? String != date)){error="Recorded payments exist. Create a separate schedule for changes to the frequency, type or first date.";return}
-            if repeatMode != "Never" && !end.isEmpty && (DataRules.date(end)==nil || end<date || payments.contains{$0.key>end && $0.value["paid"] as? Bool == true}){error="End date must follow the start and all recorded payments.";return}
-            fields["amount"]=(value*100).rounded()/100;fields["type"]=kind;fields["repeat"]=repeatMode;fields["date"]=repeatMode=="Monthly" && prior=="Monthly" ? old["date"] ?? date : date;fields["note"]=bodyText
+            if recorded && ["Weekly","Monthly","Yearly"].contains(prior) && (prior != repeatMode || old["type"] as? String != kind || (repeatMode != "Monthly" && old["date"] as? String != date)){error="Recorded payments exist. Create a separate schedule for changes to the frequency, type or first date.";return}
+            let scheduleDate=repeatMode=="Monthly" ? (prior=="Monthly" ? old["date"] as? String ?? date:FinanceRules.monthlyDate(date,payDay:payDay)):date
+            let firstDue=repeatMode=="Monthly" ? FinanceRules.monthlyDate(scheduleDate,payDay:payDay):scheduleDate
+            if repeatMode != "Never" && !end.isEmpty && (DataRules.date(end)==nil || end<firstDue || payments.contains{$0.key>end && $0.value["paid"] as? Bool == true}){error="End date must follow the start and all recorded payments.";return}
+            fields["amount"]=(value*100).rounded()/100;fields["type"]=kind;fields["repeat"]=repeatMode;fields["date"]=scheduleDate;fields["note"]=bodyText
             fields["end"]=repeatMode=="Never" ? "":end;fields["paid"]=repeatMode=="Never" ? paid : old["paid"] as? Bool ?? false
-            fields["payments"]=payments
-            if repeatMode=="Monthly"{fields["payDay"]=payDay}
+            if repeatMode=="Never" {
+                fields["payments"] = (!paid && old["date"] as? String==scheduleDate && payments[scheduleDate]?["manualUnpaid"] as? Bool==true) ? [scheduleDate:payments[scheduleDate] ?? [:]] : [String:Object]()
+                fields["payDay"]=NSNull()
+            }else{fields["payments"]=payments;if repeatMode=="Monthly"{fields["payDay"]=payDay}else{fields["payDay"]=NSNull()}}
         default:return
         }
         let ok=await model.modify{ s in
@@ -256,7 +294,7 @@ struct RecordPage:View{
         if archived{
             ForEach(Array(DataRules.rows(model.state,"archivedRecords").enumerated()),id:\.offset){_,a in
                 if a["kind"] as? String==key,let row=a["record"] as? Object{
-                    HStack{Text(Record(raw:row).name);Spacer();Button("Restore"){Task{_ = await model.modify{s in var archive=DataRules.rows(s,"archivedRecords");guard let i=archive.firstIndex(where:{$0["kind"] as? String==key && DataRules.id($0["record"] as? Object ?? [:])==DataRules.id(row)})else{throw APIError.invalidData};let entry=archive.remove(at:i);var list=DataRules.rows(s,key);guard let record=entry["record"] as? Object else{throw APIError.invalidData};list.append(record);s[key]=list;s["archivedRecords"]=archive}}}.disabled(!model.canWrite)}.skyCard()
+                    HStack{Text(Record(raw:row).name);Spacer();Button("Restore"){Task{_ = await model.modify{s in try DataRules.restore(&s,key:key,id:DataRules.id(row))}}}.disabled(!model.canWrite)}.skyCard()
                 }
             }
         }else{
@@ -365,5 +403,19 @@ struct ProjectNoteEditor:View{
             projects[i]["projectNotes"]=notes;s["projects"]=projects
         }
         if ok{dismiss()}else{error=model.notice}
+    }
+}
+
+struct ArchivedRecordsPanel:View{
+    @EnvironmentObject var model:Workspace
+    let key:String
+    @State private var expanded=false
+    var body:some View{
+        let items=DataRules.rows(model.state,"archivedRecords").filter{$0["kind"] as? String==key}.compactMap{$0["record"] as? Object}.map(Record.init(raw:))
+        if !items.isEmpty{
+            DisclosureGroup("Archived (\(items.count))",isExpanded:$expanded){
+                ForEach(items){r in HStack{Text(r.name);Spacer();Button("Restore"){Task{_ = await model.modify{s in try DataRules.restore(&s,key:key,id:r.id)}}}.disabled(!model.canWrite)}}
+            }.skyCard()
+        }
     }
 }

@@ -35,6 +35,7 @@ struct CalendarPage:View{
         if events.isEmpty{Text("No events on this day").foregroundStyle(Theme.muted).skyCard()}
         ForEach(events){r in HStack{VStack(alignment:.leading){Text(r.name).font(.headline);Text(r.text("type")+" · "+r.text("cat")).font(.caption).foregroundStyle(Theme.muted)};Spacer();Button{edit=EditorRequest(key:"events",recordID:r.id)}label:{Image(systemName:"pencil")}.disabled(!model.canWrite);Button(role:.destructive){target=r}label:{Image(systemName:"archivebox")}.disabled(!model.canWrite)}.skyCard()}
         HStack{Button("Add birthday"){edit=EditorRequest(key:"events",defaults:["type":"Birthday","date":date,"repeat":"Yearly"])};Spacer();Button("Quick add event"){edit=EditorRequest(key:"events",defaults:["type":"Event","date":date])}}.disabled(!model.canWrite)
+        ArchivedRecordsPanel(key:"events")
         Color.clear.frame(height:1).sheet(item:$edit){RecordEditor(request:$0)}.confirmationDialog("Archive event?",isPresented:Binding(get:{target != nil},set:{if !$0{target=nil}}),titleVisibility:.visible){Button("Archive",role:.destructive){if let r=target{Task{_ = await model.modify{s in try DataRules.archive(&s,key:"events",id:r.id,date:model.today)}}};target=nil}}
     }
     func shift(_ n:Int){day=DataRules.calendar.date(byAdding:.month,value:n,to:start) ?? day}
@@ -85,10 +86,10 @@ struct SavedMealPage:View{
 struct FinanceOccurrence:Identifiable{
     let record:Record,day:String
     var id:String{"\(record.id):"+day}
-    var payment:Object{(record.raw["payments"] as? [String:Object] ?? [:])[day] ?? [:]}
-    var confirmed:Bool { payment["paid"] as? Bool == true || (payment.isEmpty && day==record.text("date") && record.flag("paid")) }
-    var paid:Bool { if confirmed{return true};if payment["manualUnpaid"] as? Bool == true || (payment["paid"] as? Bool == false && day != record.text("date") && payment["manualUnpaid"] as? Bool != false){return false};return (record.text("repeat") != "Never" || ["Bill","Direct debit","Standing order","Subscription","Income"].contains(record.text("type"))) && day<=DataRules.day(Date()) }
-    var amount:Double{(payment["amount"] as? NSNumber)?.doubleValue ?? record.number("amount")}
+    var receipt:Object?{FinanceRules.payment(record,day)}
+    var confirmed:Bool{receipt != nil}
+    var paid:Bool{confirmed || (!FinanceRules.missed(record,day) && (FinanceRules.recurring(record) || FinanceRules.isBill(record) || record.text("type")=="Income") && day<=DataRules.day(Date()))}
+    var amount:Double{(receipt?["amount"] as? NSNumber)?.doubleValue ?? record.number("amount")}
 }
 struct FinancePage:View{
     @EnvironmentObject var model:Workspace
@@ -97,31 +98,8 @@ struct FinancePage:View{
     @State private var query=""
     var monthStart:Date{DataRules.calendar.date(from:DataRules.calendar.dateComponents([.year,.month],from:month)) ?? month}
     var occurrences:[FinanceOccurrence]{
-        let count=DataRules.calendar.range(of:.day,in:.month,for:monthStart)?.count ?? 30
-        var result:[FinanceOccurrence]=[]
-        for r in model.records("money"){
-            let anchor=r.text("date"),repeatMode=r.text("repeat"),end=r.text("end")
-            guard let first=DataRules.date(anchor) else{continue}
-            for n in 1...count{
-                guard let d=DataRules.calendar.date(byAdding:.day,value:n-1,to:monthStart)else{continue}
-                let key=DataRules.day(d)
-                let paymentMap=r.raw["payments"] as? [String:Object] ?? [:]
-                let paidDates=Set((paymentMap.filter{$0.value["paid"] as? Bool == true}.keys.map{$0}) + (r.flag("paid") && paymentMap[anchor]==nil ? [anchor]:[])).filter{$0.prefix(7)==key.prefix(7)}
-                let explicit=paidDates.contains(key)
-                let afterStart=repeatMode=="Monthly" ? key.prefix(7)>=anchor.prefix(7):key>=anchor
-                guard afterStart && (end.isEmpty || key<=end) else{continue}
-                let delta=DataRules.calendar.dateComponents([.day],from:first,to:d).day ?? -1
-                let match:Bool
-                switch repeatMode{
-                case "Monthly":match=paidDates.isEmpty ? n==min(count,Int(r.number("payDay"))>0 ? Int(r.number("payDay")):Int(anchor.suffix(2)) ?? 1):explicit
-                case "Weekly":match=delta>=0 && delta%7==0
-                case "Yearly":match=key.dropFirst(5).prefix(2)==anchor.dropFirst(5).prefix(2) && n==min(count,Int(anchor.suffix(2)) ?? 1)
-                default:match=key==anchor
-                }
-                if match{result.append(FinanceOccurrence(record:r,day:key))}
-            }
-        }
-        return result.sorted{$0.day<$1.day}
+        model.records("money").flatMap{r in FinanceRules.dates(r,month:monthStart).map{FinanceOccurrence(record:r,day:$0)}}
+            .sorted{a,b in a.day==b.day ? a.record.id<b.record.id:a.day<b.day}
     }
     var body:some View{
         if model.financePrivate{
@@ -129,8 +107,9 @@ struct FinancePage:View{
         }else{
             HStack{Button{shift(-1)}label:{Image(systemName:"chevron.left")};Spacer();Text(monthStart.formatted(.dateTime.month(.wide).year())).font(.headline);Spacer();Button{shift(1)}label:{Image(systemName:"chevron.right")};Button{editor=EditorRequest(key:"money",defaults:["date":DataRules.day(monthStart)])}label:{Image(systemName:"plus.circle.fill")}.disabled(!model.canWrite)}
             let all=occurrences
-            let income=all.filter{$0.record.text("type")=="Income"}.reduce(0.0){$0+$1.amount},expenses=all.filter{$0.record.text("type") != "Income"}.reduce(0.0){$0+$1.amount}
-            VStack(alignment:.leading,spacing:10){moneyRow("Scheduled income",income);moneyRow("Scheduled outgoing",expenses);moneyRow("Scheduled balance",income-expenses);Button("Hide finances"){Task{_ = await model.modify{$0["financePrivate"]=true}}}.disabled(!model.canWrite)}.skyCard()
+            let income=FinanceRules.sum(all.filter{$0.record.text("type")=="Income"}.map(\.amount)),expenses=FinanceRules.sum(all.filter{$0.record.text("type") != "Income"}.map(\.amount))
+            let paidIn=FinanceRules.sum(all.filter{$0.record.text("type")=="Income" && $0.paid}.map(\.amount)),paidOut=FinanceRules.sum(all.filter{$0.record.text("type") != "Income" && $0.paid}.map(\.amount))
+            VStack(alignment:.leading,spacing:10){moneyRow("Scheduled income",income);moneyRow("Scheduled outgoing",expenses);moneyRow("Scheduled balance",income-expenses);moneyRow("Estimated cash flow",paidIn-paidOut);Text("Payment status is based on date or your confirmation, not bank data.").font(.caption).foregroundStyle(Theme.muted);Button("Hide finances"){Task{_ = await model.modify{$0["financePrivate"]=true}}}.disabled(!model.canWrite)}.skyCard()
             TextField("Find payment",text:$query).textFieldStyle(.roundedBorder)
             ForEach(all.filter{query.isEmpty || $0.record.name.localizedCaseInsensitiveContains(query)}){o in
                 VStack(alignment:.leading,spacing:7){HStack{Text(o.record.name).font(.headline);Spacer();Text(o.amount.formatted(.currency(code:"GBP"))).font(.headline)};Text(o.day+" · "+o.record.text("type")+" · "+o.record.text("repeat")).font(.caption).foregroundStyle(Theme.muted)
@@ -144,8 +123,11 @@ struct FinancePage:View{
     func shift(_ n:Int){month=DataRules.calendar.date(byAdding:.month,value:n,to:monthStart) ?? month}
     func setPaid(_ o:FinanceOccurrence,status:Int)async{
         _ = await model.modify{s in try DataRules.update(&s,key:"money",id:o.record.id){r in
+            let latest=Record(raw:r)
+            guard let day=DataRules.date(o.day),FinanceRules.dates(latest,month:day).contains(o.day) else{throw APIError.invalidChange("Payment schedule changed. Refresh and try again.")}
+            let amount=(FinanceRules.payment(latest,o.day)?["amount"] as? NSNumber)?.doubleValue ?? latest.number("amount")
             var payments=r["payments"] as? [String:Object] ?? [:]
-            if status==0{payments.removeValue(forKey:o.day)}else if status==1{payments[o.day]=["paid":true,"amount":o.amount]}else{payments[o.day]=["paid":false,"manualUnpaid":true]}
+            if status==0{payments.removeValue(forKey:o.day)}else if status==1{payments[o.day]=["paid":true,"amount":amount]}else{payments[o.day]=["paid":false,"manualUnpaid":true]}
             r["payments"]=payments;if r["date"] as? String==o.day{r["paid"] = status==1}
         }}
     }
@@ -160,10 +142,10 @@ struct ServerPage:View{
             VStack(alignment:.leading,spacing:9){
                 let sample=(d["sampled"] as? NSNumber)?.doubleValue ?? 0
                 if sample>0{Text("Sample: "+Date(timeIntervalSince1970:sample).formatted()).font(.caption).foregroundStyle(Theme.muted)}
-                display("CPU",d["cpu"].map{"\($0)%"} ?? "—")
-                display("Load",d["load"].map{"\($0)"} ?? "—")
+                display("CPU",number(d["cpu"],digits:1,suffix:"%"))
+                display("Load",number(d["load"],digits:2))
                 display("Uptime",((d["uptime"] as? NSNumber).map{"\(Int($0.doubleValue/3600)) hours"}) ?? "—")
-                ForEach(["memory","system","media"],id:\.self){k in if let r=d[k] as? Object{Text(k.capitalized).font(.headline);objectRows(r)}}
+                ForEach(["memory","system","media"],id:\.self){k in if let r=d[k] as? Object{capacity(k == "memory" ? "Memory" : k == "system" ? "System storage" : "Media storage",r)}}
             }.skyCard()
             if let monitors=d["monitoring"] as? Object{ForEach(monitors.keys.sorted(),id:\.self){k in if let r=monitors[k] as? Object{VStack(alignment:.leading){Text(k.capitalized).font(.headline);objectRows(r)}.skyCard()}}}
             if let services=d["services"] as? Object{VStack(alignment:.leading){Text("Services").font(.headline);ForEach(services.keys.sorted(),id:\.self){k in display(k,(services[k] as? Bool).map{$0 ? "Reachable":"Offline"} ?? "Unknown")}}.skyCard()}
@@ -171,7 +153,25 @@ struct ServerPage:View{
         ForEach(["volumes","containers","units","devices","network","media_dirs"],id:\.self){key in
             if let rows=i[key] as? [Object],!rows.isEmpty{VStack(alignment:.leading,spacing:9){Text(key.replacingOccurrences(of:"_",with:" ").capitalized).font(.headline);ForEach(Array(rows.enumerated()),id:\.offset){_,r in DisclosureGroup(r["label"] as? String ?? r["name"] as? String ?? r["path"] as? String ?? "Item"){objectRows(r)}}}.skyCard()}
         }
-        Color.clear.frame(height:1).task{guard !model.preview else{return};while !Task.isCancelled && model.unlocked{await model.refreshServer();let seconds=UInt64(Int(model.preference("serverRefresh","30")) ?? 30);do{try await Task.sleep(nanoseconds:max(15,min(60,seconds))*1_000_000_000)}catch{break}}}
+        Color.clear.frame(height:1).task{guard !model.preview else{return};while !Task.isCancelled && model.unlocked{await model.refreshServer();let seconds=max(15,min(60,Int(model.preference("serverRefresh","30")) ?? 30));do{try await Task.sleep(nanoseconds:UInt64(seconds)*1_000_000_000)}catch{break}}}
+    }
+    func number(_ value:Any?,digits:Int,suffix:String="")->String{
+        guard let n=value as? NSNumber,n.doubleValue.isFinite else{return "—"}
+        return n.doubleValue.formatted(.number.precision(.fractionLength(0...digits)))+suffix
+    }
+    func bytes(_ value:Any?)->String{
+        guard let n=value as? NSNumber,n.doubleValue.isFinite,n.doubleValue>=0,n.doubleValue<Double(Int64.max) else{return "—"}
+        let formatter=ByteCountFormatter();formatter.countStyle = .decimal;formatter.includesUnit=true
+        return formatter.string(fromByteCount:n.int64Value)
+    }
+    func capacity(_ label:String,_ r:Object)->some View{
+        VStack(alignment:.leading,spacing:7){
+            let percentage=(r["used_pct"] as? NSNumber)?.doubleValue
+            HStack{Text(label).font(.headline);Spacer();Text(number(r["used_pct"],digits:1,suffix:"%")).monospacedDigit().foregroundStyle(Theme.muted)}
+            if let p=percentage,p.isFinite{ProgressView(value:min(100,max(0,p)),total:100).tint(p>=90 ? .orange : Theme.blue)}
+            display("Available",bytes(r["free"]))
+            display("Total",bytes(r["total"]))
+        }.padding(.top,6)
     }
     func display(_ key:String,_ value:String)->some View{HStack(alignment:.top){Text(key).foregroundStyle(Theme.muted);Spacer();Text(value).multilineTextAlignment(.trailing)}.font(.subheadline)}
     func objectRows(_ obj:Object)->some View{ForEach(obj.keys.sorted(),id:\.self){k in if let v=obj[k] as? String{display(k,v)}else if let v=obj[k] as? NSNumber{display(k,v.stringValue)}else if let rows=obj[k] as? [Object]{DisclosureGroup(k+" (\(rows.count))"){ForEach(Array(rows.enumerated()),id:\.offset){_,r in Text(r.keys.sorted().compactMap{key in if let v=r[key] as? String{return key+": "+v};if let v=r[key] as? NSNumber{return key+": "+v.stringValue};return nil}.joined(separator:" · ")).font(.caption)}}}else if let a=obj[k] as? [String]{display(k,a.joined(separator:", "))}}}

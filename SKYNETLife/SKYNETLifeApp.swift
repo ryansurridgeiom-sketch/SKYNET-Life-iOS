@@ -24,34 +24,16 @@ enum Theme {
     }
     static let bg = palette(UIColor(red:0.065,green:0.085,blue:0.12,alpha:1),UIColor(red:0.92,green:0.95,blue:0.97,alpha:1))
     static let panel = palette(UIColor(red:0.095,green:0.14,blue:0.19,alpha:1),.white)
-    static let blue = palette(UIColor(red:0.51,green:0.79,blue:0.94,alpha:1),UIColor(red:0.09,green:0.39,blue:0.57,alpha:1))
-    static let muted = palette(UIColor(red:0.62,green:0.71,blue:0.80,alpha:1),UIColor(red:0.30,green:0.38,blue:0.46,alpha:1))
-    static let gold = palette(UIColor(red:0.91,green:0.76,blue:0.48,alpha:1),UIColor(red:0.57,green:0.35,blue:0.08,alpha:1))
-}
-
-struct Record: Identifiable {
-    let raw: [String: Any]
-    var id: Int { raw["id"] as? Int ?? -1 }
-    func text(_ key: String) -> String { raw[key] as? String ?? "" }
-    func flag(_ key: String) -> Bool { raw[key] as? Bool ?? false }
-    func number(_ key: String) -> Double { (raw[key] as? NSNumber)?.doubleValue ?? 0 }
-    func rows(_ key: String) -> [Record] { (raw[key] as? [[String: Any]] ?? []).map(Record.init(raw:)) }
-    var name: String { text("name") }
-}
-
-enum APIError: LocalizedError {
-    case invalidAddress, invalidData, unauthorized, throttled, conflict, status(Int), invalidChange(String)
-    var errorDescription: String? {
-        switch self {
-        case .invalidAddress: return "Enter your trusted HTTPS Tailscale server address."
-        case .invalidData: return "The server returned an unexpected response."
-        case .unauthorized: return "Incorrect PIN or expired session. Unlock again."
-        case .throttled: return "Too many attempts. Wait a minute before trying again."
-        case .conflict: return "Another device changed your workspace. Refresh and try again."
-        case .invalidChange(let message): return message
-        case .status(let code): return "The server returned HTTP \(code)."
+    static var blue: Color {
+        switch UserDefaults.standard.string(forKey:"skynet-ios-accent") {
+        case "Teal": return palette(UIColor(red:0.41,green:0.83,blue:0.68,alpha:1),UIColor(red:0.09,green:0.45,blue:0.30,alpha:1))
+        case "Purple": return palette(UIColor(red:0.74,green:0.65,blue:0.95,alpha:1),UIColor(red:0.46,green:0.32,blue:0.68,alpha:1))
+        case "Amber": return palette(UIColor(red:0.91,green:0.76,blue:0.48,alpha:1),UIColor(red:0.54,green:0.36,blue:0.09,alpha:1))
+        default: return palette(UIColor(red:0.51,green:0.79,blue:0.94,alpha:1),UIColor(red:0.09,green:0.39,blue:0.57,alpha:1))
         }
     }
+    static let muted = palette(UIColor(red:0.62,green:0.71,blue:0.80,alpha:1),UIColor(red:0.30,green:0.38,blue:0.46,alpha:1))
+    static let gold = palette(UIColor(red:0.91,green:0.76,blue:0.48,alpha:1),UIColor(red:0.57,green:0.35,blue:0.08,alpha:1))
 }
 
 // Cookies exist only in memory for this app session. Default system TLS validation.
@@ -65,26 +47,30 @@ final class Workspace: ObservableObject {
     @Published private(set) var state: [String: Any] = [:]
     @Published private(set) var address = UserDefaults.standard.string(forKey: "skynet-ios-server") ?? "https://skynet.tail8c3316.ts.net"
     private var revision = 0
+    @Published private(set) var needsRefresh = false
+    var currentRevision: Int { revision }
     private var snapshot: [String: Any] = [:]
     @Published private(set) var online = false
     @Published var notice = ""
     @Published var serverStatus: [String: Any] = [:]
     @Published var inventory: [String: Any] = [:]
     @Published var fileStatus: [String: Any] = [:]
-    var canWrite: Bool { unlocked && !preview && !busy && online }
+    var canWrite: Bool { unlocked && !preview && !busy && online && !needsRefresh }
     var vaultCipher: [String: Any]? { snapshot["vaultCipher"] as? [String: Any] }
     var hasLegacyVault: Bool { !(snapshot["vaultItems"] as? [[String: Any]] ?? []).isEmpty }
     func publish(_ payload: [String: Any], revision: Int) {
         snapshot = payload
         self.revision = revision
+        needsRefresh = false
         var visible = payload
         visible.removeValue(forKey: "vaultItems")
         visible.removeValue(forKey: "vaultCipher")
+        UserDefaults.standard.set(payload["accent"] as? String ?? "Blue",forKey:"skynet-ios-accent")
         state = visible
         online = true
     }
     func modify(_ change: (inout [String: Any]) throws -> Void) async -> Bool {
-        guard canWrite else { notice = "Connect and unlock before making changes."; return false }
+        guard canWrite else { notice = needsRefresh ? "Workspace changed. Pull down to refresh before editing." : "Connect and unlock before making changes."; return false }
         busy = true; notice = ""; defer { busy = false }
         do {
             var candidate = snapshot
@@ -94,8 +80,8 @@ final class Workspace: ObservableObject {
             guard let newRevision = reply["revision"] as? Int else { throw APIError.invalidData }
             publish(candidate, revision: newRevision); notice = "Saved to SKYNET"; return true
         } catch APIError.conflict {
-            do { try await load() } catch { online = false }
-            notice = "Workspace changed on another device. Review the latest data and try again."
+            needsRefresh = true
+            notice = "Workspace changed on another device. Close this editor, pull down to refresh and reopen it."
         } catch APIError.unauthorized { clear(); status = "Session expired. Unlock again." }
         catch { notice = error.localizedDescription; if error is URLError { online = false } }
         return false
@@ -108,14 +94,24 @@ final class Workspace: ObservableObject {
         guard canWrite else { return false }
         busy = true; notice = ""; defer { busy = false }
         do { _ = try await request("/api/project-files/" + action, payload: payload)
-            fileStatus = try await fetch("/api/project-files"); notice = "Files updated"; return true
+            do { fileStatus = try await fetch("/api/project-files"); notice = "Files updated" }
+            catch { notice = "File change was saved. Refresh the file list." }
+            return true
         } catch APIError.unauthorized { clear(); status = "Session expired. Unlock again." }
         catch { notice = error.localizedDescription }
         return false
     }
     func checkConnection() async {
         guard unlocked && !preview && !busy else{return}
-        do{_ = try await fetch("/api/session");online=true}catch{online=false}
+        // Check the state revision without replacing data underneath an open editor.
+        // Explicit refresh loads a new snapshot; conflict checks protect writes in between.
+        busy = true; defer { busy = false }
+        do {
+            let response = try await fetch("/api/state")
+            guard let latest = response["revision"] as? Int else { throw APIError.invalidData }
+            online = true
+            if latest != revision { needsRefresh = true }
+        } catch { if unlocked { online = false } }
     }
     func refreshFiles() async {
         guard unlocked && !preview else { return }
@@ -135,7 +131,8 @@ final class Workspace: ObservableObject {
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         do {
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size > 0, size <= 100*1024*1024 else { throw APIError.invalidChange("Choose a file up to 100 MiB.") }
+            let limit = (fileStatus["maxFile"] as? NSNumber)?.int64Value ?? 100*1024*1024
+            guard size > 0, Int64(size) <= limit else { throw APIError.invalidChange("File exceeds the server upload limit.") }
             guard let target = URL(string:"/api/project-files/upload",relativeTo:endpoint)?.absoluteURL else { throw APIError.invalidAddress }
             var req = URLRequest(url:target); req.httpMethod = "POST"; req.timeoutInterval = 120
             req.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
@@ -146,17 +143,23 @@ final class Workspace: ObservableObject {
             req.setValue(folder.addingPercentEncoding(withAllowedCharacters:allowed),forHTTPHeaderField:"X-Project-Folder")
             req.setValue(String(size),forHTTPHeaderField:"Content-Length")
             let (_, response) = try await session.upload(for:req,fromFile:url)
-            guard let http = response as? HTTPURLResponse else { throw APIError.invalidData }
+            guard self.session === session, let http = response as? HTTPURLResponse else { throw APIError.invalidData }
+            if http.statusCode == 401 { throw APIError.unauthorized }
             guard http.statusCode == 201 else { throw APIError.status(http.statusCode) }
-            fileStatus = try await fetch("/api/project-files"); notice = "File uploaded"; return true
-        } catch { notice = error.localizedDescription; return false }
+            do { fileStatus = try await fetch("/api/project-files"); notice = "File uploaded" }
+            catch { notice = "Upload was saved. Refresh the file list." }
+            return true
+        } catch APIError.unauthorized { clear(); status = "Session expired. Unlock again."; return false }
+        catch { notice = error.localizedDescription; return false }
     }
     func downloadFile(id: String, name: String) async -> URL? {
         guard !preview, unlocked, let session, let endpoint, id.range(of:"^[a-f0-9]{32}$",options:.regularExpression) != nil,
               let target = URL(string:"/api/project-files/download/"+id,relativeTo:endpoint)?.absoluteURL else { return nil }
         do {
             let (temp,response) = try await session.download(from:target)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw APIError.invalidData }
+            guard self.session === session, let http = response as? HTTPURLResponse else { throw APIError.invalidData }
+            if http.statusCode == 401 { throw APIError.unauthorized }
+            guard http.statusCode == 200 else { throw APIError.status(http.statusCode) }
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
             let safe = URL(fileURLWithPath:name).lastPathComponent
@@ -165,7 +168,8 @@ final class Workspace: ObservableObject {
             try FileManager.default.moveItem(at:temp,to:dest)
             try FileManager.default.setAttributes([.protectionKey:FileProtectionType.complete],ofItemAtPath:dest.path)
             return dest
-        } catch { notice = error.localizedDescription; return nil }
+        } catch APIError.unauthorized { clear(); status = "Session expired. Unlock again."; return nil }
+        catch { notice = error.localizedDescription; return nil }
     }
     private var endpoint: URL?
     private var session: URLSession?
@@ -254,10 +258,12 @@ final class Workspace: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(base.absoluteString, forHTTPHeaderField: "Origin")
             request.setValue("1", forHTTPHeaderField: "X-Skynet")
-            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            guard body.count <= 2*1024*1024 else { throw APIError.invalidChange("Workspace exceeds the server request limit. Export it and review storage on the website.") }
+            request.httpBody = body
         }
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw APIError.invalidData }
+        guard self.session === session, let http = response as? HTTPURLResponse else { throw APIError.invalidData }
         switch http.statusCode {
         case 200..<300: break
         case 401: throw APIError.unauthorized
@@ -284,7 +290,10 @@ final class Workspace: ObservableObject {
     }
     private func load() async throws {
         let data = try await request("/api/state")
-        guard let rev = data["revision"] as? Int, let payload = data["state"] as? [String: Any] else { throw APIError.invalidData }
+        guard let rev = data["revision"] as? Int else { throw APIError.invalidData }
+        guard let payload = data["state"] as? [String: Any] else { throw APIError.invalidChange("Open the SKYNET website once to initialize the workspace, then unlock here.") }
+        let arrays = ["tasks","notes","projects","events","habits","savedMeals","foods","money","vaultItems","layouts","dashboardTiles","financeTiles"]
+        guard payload["next"] is Int, arrays.allSatisfy({payload[$0] is [Any]}) else { throw APIError.invalidData }
         publish(payload, revision: rev)
     }
     func refresh() async {
@@ -295,28 +304,16 @@ final class Workspace: ObservableObject {
         catch { online = false; status = error.localizedDescription }
     }
     func lock() async {
+        guard !busy else { return }
+        busy = true; defer { busy = false }
         if unlocked && !preview { _ = try? await request("/logout", payload: [:]) }
         clear(); status = ""
     }
     private func clear() {
-        unlocked = false; preview = false; state = [:]; revision = 0; snapshot = [:]; online = false; notice = ""; fileStatus = [:]; inventory = [:]; serverStatus = [:]
+        unlocked = false; preview = false; state = [:]; revision = 0; snapshot = [:]; online = false; needsRefresh = false; notice = ""; fileStatus = [:]; inventory = [:]; serverStatus = [:]
         session?.invalidateAndCancel(); session = nil; endpoint = nil
     }
-    // Demo is deliberately not linked to the server or a real workspace.
-    func sample() {
-        clear()
-        state = [
-            "profileName": "Demo workspace",
-            "sidebarOrder": ["Overview","Habit Tracker","Food Diary","My Tasks","Projects","Notes","Calendar","Finances","Server","Password Vault","Project Files","Settings"],
-            "tasks": [["id": 1, "name": "Prepare for the week", "cat": "Personal", "done": false, "steps": [["name":"Plan the week","done":false],["name":"Clear desk","done":true]]]],
-            "habits": [["id": 2, "name": "Morning routine", "freq":"Daily","cat":"Health","checks":[:]],["id":3,"name":"Read","freq":"Daily","cat":"Personal","checks":[today:true]]],
-            "projects": [["id":4,"name":"Home server","cat":"Server","steps":[["name":"Check backups","done":true],["name":"Test remote access","done":false]]]],
-            "notes": [["id":5,"name":"Weekend ideas","cat":"Personal","body":"A walk, some reading and a little time away from screens."]],
-            "events": [["id":6,"name":"Weekend plan","date":today,"type":"Event","cat":"Personal"]],
-            "foods": [], "financePrivate": true, "goal": 0
-        ]
-        preview = true; unlocked = true; status = "Demo · no server writes"
-    }
+
 }
 
 final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -424,47 +421,75 @@ struct ConnectionSettingsView: View {
 
 struct LoginView: View {
     @EnvironmentObject var model: Workspace
+    @Environment(\.scenePhase) private var phase
     @State private var pin = ""
     @State private var connectionSettings = false
     @AppStorage("skynet-ios-light") private var lightMode = false
+    private let keys = ["1","2","3","4","5","6","7","8","9","clear","0","delete"]
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "hexagon").font(.system(size: 36, weight: .medium)).foregroundStyle(Theme.blue)
+                VStack(spacing: 20) {
+                    HStack {
                         Spacer()
                         VPNButton().disabled(model.busy)
-                        Button { lightMode.toggle() } label: { Image(systemName: lightMode ? "moon" : "sun.max").frame(width:44,height:44) }.accessibilityLabel("Change theme")
+                        Button { lightMode.toggle() } label: {
+                            Image(systemName: lightMode ? "moon" : "sun.max").frame(width:44,height:44)
+                        }.accessibilityLabel("Change theme")
                     }
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(spacing: 7) {
+                        Image(systemName: "hexagon").font(.system(size: 48, weight: .medium)).foregroundStyle(Theme.blue)
                         Text("SKYNET").font(.system(size: 30, weight: .semibold, design: .monospaced)).tracking(5)
                         Text("LIFE").font(.headline).tracking(6).foregroundStyle(Theme.blue)
                     }
-                    Text("Your private workspace").font(.title3).bold()
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("PIN").font(.caption).foregroundStyle(Theme.muted)
-                        SecureField("Workspace PIN", text: $pin).textFieldStyle(.roundedBorder).keyboardType(.numberPad)
+                    VStack(spacing: 14) {
+                        Text("Enter your PIN").font(.title3.weight(.semibold))
+                        HStack(spacing: 9) {
+                            ForEach(0..<8,id: \.self) { position in
+                                Circle().fill(position < pin.count ? Theme.blue : Theme.muted.opacity(0.23))
+                                    .frame(width: 12,height: 12)
+                            }
+                            if pin.count > 8 { Text("+\(pin.count - 8)").font(.caption).foregroundStyle(Theme.muted) }
+                        }.frame(maxWidth:.infinity,minHeight:48)
+                            .background(Theme.bg,in:RoundedRectangle(cornerRadius:12))
+                            .accessibilityLabel("\(pin.count) PIN digits entered")
+                        LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:9),count:3),spacing:9) {
+                            ForEach(keys,id: \.self) { key in
+                                Button {
+                                    if key == "delete" { if !pin.isEmpty { pin.removeLast() } }
+                                    else if key == "clear" { pin = "" }
+                                    else if pin.count < 64 { pin += key }
+                                } label: {
+                                    Group {
+                                        if key == "delete" { Image(systemName:"delete.left").font(.title3) }
+                                        else if key == "clear" { Text("Clear").font(.footnote.weight(.semibold)) }
+                                        else { Text(key).font(.system(size:27,weight:.medium,design:.rounded)) }
+                                    }.frame(maxWidth:.infinity,minHeight:57)
+                                        .background(Theme.bg,in:RoundedRectangle(cornerRadius:13))
+                                        .foregroundStyle(key == "clear" || key == "delete" ? Theme.muted : Color.primary)
+                                }.buttonStyle(.plain).disabled(model.busy)
+                                    .accessibilityLabel(key == "delete" ? "Delete last digit" : key == "clear" ? "Clear PIN" : key)
+                            }
+                        }
                         Button {
                             let input = pin; pin = ""
                             Task { await model.login(pin: input) }
                         } label: {
-                            HStack { Spacer(); if model.busy { ProgressView() } else { Text("Unlock").bold() }; Spacer() }.padding(8)
+                            HStack { Spacer(); if model.busy { ProgressView() } else { Label("Unlock",systemImage:"lock.open").bold() }; Spacer() }.padding(10)
                         }.buttonStyle(.borderedProminent).disabled(model.busy || pin.count < 8)
                         if !model.status.isEmpty { Text(model.status).font(.footnote).foregroundStyle(.orange) }
                     }.skyCard()
-                    Button("Explore with demo data") { pin = ""; model.sample() }.buttonStyle(.bordered).disabled(model.busy)
-                }.padding(24).frame(maxWidth: 460)
-            }
+                }.padding(20).frame(maxWidth: 460)
+            }.defaultScrollAnchor(.center)
             HStack {
                 Spacer()
-                Button { connectionSettings = true } label: {
-                    Label("Connection settings", systemImage: "gearshape")
-                        .font(.footnote).frame(minHeight: 44)
+                Button { pin = ""; connectionSettings = true } label: {
+                    Label("Connection settings", systemImage: "gearshape").font(.footnote).frame(minHeight:44)
                 }.disabled(model.busy)
-            }.padding(.horizontal, 24)
-        }.frame(maxWidth: .infinity).background(Theme.bg.ignoresSafeArea())
-        .sheet(isPresented: $connectionSettings) { ConnectionSettingsView() }
+            }.padding(.horizontal,24)
+        }.frame(maxWidth:.infinity).background(Theme.bg.ignoresSafeArea())
+        .sheet(isPresented:$connectionSettings){ConnectionSettingsView()}
+        .onChange(of:phase){_,next in if next != .active { pin = "" }}
     }
 }
 
@@ -521,9 +546,14 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $more) {
             NavigationStack {
-                List(model.visiblePages, id: \.self) { page in
-                    Button { selected = page; more = false } label: {
-                        Label(page, systemImage: symbol(page)).foregroundStyle(.primary)
+                List {
+                    ForEach(model.visiblePages, id: \.self) { page in
+                        Button { selected = page; more = false } label: {
+                            Label(page, systemImage: symbol(page)).foregroundStyle(.primary)
+                        }
+                    }
+                    Section {
+                        WebSettingsLink(title:"Open full SKYNET website")
                     }
                 }.navigationTitle("Workspace").toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { more = false } } }
             }.presentationDetents([.medium,.large])
@@ -531,7 +561,7 @@ struct WorkspaceView: View {
         .onAppear { let start = (model.state["prefs"] as? [String:Any])?["startPage"] as? String ?? "Overview"; selected = model.visiblePages.contains(start) ? start : model.visiblePages.first ?? "Overview" }
         .task { while !Task.isCancelled && model.unlocked { if phase == .active { await model.checkConnection() }; do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break } } }
         .onChange(of: phase) { _, next in
-            if next == .active { Task { await model.refresh() } }
+            if next == .active { Task { await model.checkConnection() } }
         }
     }
     func tabButton(_ page: String, active: Bool, action: @escaping () -> Void) -> some View {
