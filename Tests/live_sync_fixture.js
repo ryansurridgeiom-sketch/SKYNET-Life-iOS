@@ -45,4 +45,10 @@ function client(width){
  const final=await (await desktop.fetch('/api/state')).json();
  assert(final.state.notes.some(x=>x.id===802)&&!final.state.notes.some(x=>x.id===801));
  console.log('PASS: concurrent stale write refused, newer change retained and conflict reported');
+ // The restored header uses the existing website logout API. Verify that
+ // a phone logout revokes its session without signing the desktop out.
+ assert.equal((await phone.fetch('/logout',{method:'POST',headers:{'Content-Type':'application/json','X-Skynet':'1'},body:'{}'})).status,200);
+ assert.equal((await phone.fetch('/api/session')).status,401);
+ assert.equal((await desktop.fetch('/api/session')).status,200);
+ console.log('PASS: phone logout revokes only its authenticated session');
 })().catch(e=>{console.error(e);process.exitCode=1});
