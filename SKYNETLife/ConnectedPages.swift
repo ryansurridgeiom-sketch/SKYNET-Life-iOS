@@ -98,8 +98,20 @@ struct FinancePage:View{
     @State private var query=""
     var monthStart:Date{DataRules.calendar.date(from:DataRules.calendar.dateComponents([.year,.month],from:month)) ?? month}
     var occurrences:[FinanceOccurrence]{
-        model.records("money").flatMap{r in FinanceRules.dates(r,month:monthStart).map{FinanceOccurrence(record:r,day:$0)}}
-            .sorted{a,b in a.day==b.day ? a.record.id<b.record.id:a.day<b.day}
+        let selectedMonth: Date = monthStart
+        let records: [Record] = model.records("money")
+        var result: [FinanceOccurrence] = []
+        for record in records {
+            let dates: [String] = FinanceRules.dates(record, month: selectedMonth)
+            for date in dates {
+                result.append(FinanceOccurrence(record: record, day: date))
+            }
+        }
+        result.sort { (a: FinanceOccurrence, b: FinanceOccurrence) -> Bool in
+            if a.day == b.day { return a.record.id < b.record.id }
+            return a.day < b.day
+        }
+        return result
     }
     var body:some View{
         if model.financePrivate{
