@@ -29,3 +29,27 @@ workflows:
     artifacts:
       - build/Build/Products/Debug-iphonesimulator/*.app
       - screenshots/*.png
+
+  ios-device:
+    name: SKYNET Life iPhone IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Generate Xcode project
+        script: |
+          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          xcodegen generate
+      - name: Build physical iPhone app
+        script: |
+          xcodebuild -project SKYNETLife.xcodeproj -scheme SKYNETLife -configuration Release -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        script: |
+          set -e
+          mkdir -p out/Payload
+          ditto build/Build/Products/Release-iphoneos/SKYNETLife.app out/Payload/SKYNETLife.app
+          cd out
+          zip -qry SKYNETLife.ipa Payload
+    artifacts:
+      - out/SKYNETLife.ipa
