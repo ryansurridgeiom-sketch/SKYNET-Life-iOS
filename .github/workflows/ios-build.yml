@@ -1,0 +1,26 @@
+name: Native iOS simulator build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build for the iOS simulator only
+        run: |
+          xcodebuild -project SKYNETLife.xcodeproj -scheme SKYNETLife -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Simulator app artifact (not installable on a physical iPhone)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SKYNETLife-simulator
+          path: build/Build/Products/Debug-iphonesimulator/SKYNETLife.app
+          retention-days: 3
