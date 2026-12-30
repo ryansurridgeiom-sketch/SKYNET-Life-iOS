@@ -15,6 +15,7 @@ struct LiveWorkspaceView: View {
             if let web = browser.webView {
                 PhoneWebSurface(webView: web)
                     .ignoresSafeArea(.container, edges: [.top, .bottom])
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
             } else {
                 ProgressView("Connecting to SKYNET")
             }
@@ -33,6 +34,7 @@ struct LiveWorkspaceView: View {
             }
         }
         .background(Theme.bg.ignoresSafeArea())
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .task { browser.start(model) }
         .onChange(of: phase) { _, next in
             if next != .active { browser.lockVault() }
@@ -100,10 +102,27 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         web.scrollView.backgroundColor = UIColor.systemBackground
         web.scrollView.contentInsetAdjustmentBehavior = .never
         webView = web
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
+                                               name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillHide(_:)),
+                                               name: UIResponder.keyboardWillHideNotification, object: nil)
         config.websiteDataStore.httpCookieStore.setCookie(cookie) { [weak self, weak web] in
             guard let self, let web, self.active else { return }
             web.load(URLRequest(url: base, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
         }
+    }
+
+    @objc private func keyboardFrameChanged(_ notification: Notification) {
+        guard let view = webView, let window = view.window,
+              let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+        let local = window.convert(frame, from: window.screen.coordinateSpace)
+        let overlap = window.bounds.intersection(local)
+        setKeyboardVisible(!overlap.isNull && overlap.height > 100)
+    }
+    @objc private func keyboardWillHide(_ notification: Notification) { setKeyboardVisible(false) }
+    private func setKeyboardVisible(_ visible: Bool) {
+        let value = visible ? "true" : "false"
+        webView?.evaluateJavaScript("document.getElementById('sky-life-clean-vault')?.classList.toggle('native-keyboard-open', " + value + ")", completionHandler: nil)
     }
 
     func retry() {
@@ -126,6 +145,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func close() {
+        NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillHideNotification, object: nil)
         active = false
         webView?.stopLoading()
         webView?.navigationDelegate = nil
@@ -316,6 +337,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
   "use strict";
   const root = document.getElementById("sky-life-clean-vault");
   if (!root) return;
+  root.classList.add("native-phone");
   const style = document.createElement("style");
   style.textContent = `
 @media(max-width:700px){
@@ -365,6 +387,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
  #sky-life-clean-vault #mobile-nav .mobile-nav-button i{width:25px!important;height:25px!important}
  #sky-life-clean-vault #mobile-top .app-logout i{width:24px!important;height:24px!important}
  #sky-life-clean-vault #mobile-nav .mobile-nav-button.active{color:var(--blue)}
+ #sky-life-clean-vault.native-keyboard-open #mobile-nav{visibility:hidden!important;pointer-events:none!important}
+ #sky-life-clean-vault.native-keyboard-open>main{padding-bottom:18px!important}
  #sky-life-clean-vault #mobile-overlay .mobile-backdrop,#sky-life-clean-vault #mobile-overlay .mobile-backdrop:hover,#sky-life-clean-vault #mobile-overlay .mobile-backdrop:active,#sky-life-clean-vault #mobile-overlay .mobile-backdrop:focus{background:rgba(0,0,0,.46)!important;box-shadow:none!important;outline:none!important;padding:0!important;-webkit-tap-highlight-color:transparent}
  #sky-life-clean-vault #mobile-overlay .mobile-sheet{width:100%;max-width:100%;max-height:84dvh;border-radius:22px 22px 0 0;padding:17px 15px 22px;background:var(--panel);overscroll-behavior:contain}
  #sky-life-clean-vault .mobile-sheet .mobile-option{min-height:48px;font-size:14px;border-radius:12px;gap:8px}
@@ -430,6 +454,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     "shield-check":'<path d="m12 2 9 4v6c0 5-5 8-9 10-4-2-9-5-9-10V6z"/><path d="m8 12 3 3 5-6"/>',
     "menu":'<path d="M4 6h16M4 12h16M4 18h16"/>',
     "plus":'<path d="M12 5v14M5 12h14"/>',
+    "minus":'<path d="M5 12h14"/>',
     "x":'<path d="m6 6 12 12M18 6 6 18"/>',
     "lock":'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4"/>',
     "search":'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
@@ -450,7 +475,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     "moon":'<path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/>'
   };
   const mask = name => 'url("data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+glyphs[name]+'</svg>')+'")';
-  style.textContent += '\n#sky-life-clean-vault{--app-sun:'+mask('sun')+';--app-moon:'+mask('moon')+'}';
+  style.textContent += '\nhtml:not([data-sky-theme="light"]) #sky-life-clean-vault.phone-compact.phone-polish #mobile-top .mobile-theme>span::after{content:none!important}html:not([data-sky-theme="light"]) #sky-life-clean-vault.phone-compact.phone-polish #mobile-top .mobile-theme>span{background:var(--blue)!important}#sky-life-clean-vault.phone-compact.phone-polish.native-phone .phone-card-plus i{font-size:0!important}\n#sky-life-clean-vault{--app-sun:'+mask('sun')+';--app-moon:'+mask('moon')+'}';
   for(const name of Object.keys(glyphs)){
     style.textContent+='\n#sky-life-clean-vault i[data-lucide="'+name+'"]{font-size:0!important;width:18px!important;height:18px;display:inline-block!important;vertical-align:middle}#sky-life-clean-vault i[data-lucide="'+name+'"]::before{content:"";display:block;width:100%;height:100%;background:currentColor;-webkit-mask:'+mask(name)+' center/contain no-repeat;mask:'+mask(name)+' center/contain no-repeat}';
   }
@@ -506,7 +531,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
   }
   function vaultPad(){
     const form=root.querySelector('form[data-kind="vault-access"]');
-    if(!form||form.querySelector('[name="confirm"]')||form.querySelector(".app-vault-keypad"))return;
+    if(!form||form.dataset.phonePin||form.querySelector('[name="confirm"]')||form.querySelector(".app-vault-keypad"))return;
     const input=form.querySelector('input[name="pass"]');
     if(!input)return;
     const field=input.closest("label")||input.parentElement;
@@ -598,7 +623,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     if(day){requestAnimationFrame(()=>{const detail=root.querySelector("#cal-day-detail");if(detail&&!root.querySelector("#sky-form form"))detail.querySelector('[data-a="add-event"]')?.click()})}
   },true);
   // The original web app owns all writes, encryption, conflicts and navigation.
-  window.skynetPhoneLockVault=()=>{const b=root.querySelector('[data-a="vault-toggle"]');if(b)b.click();const form=root.querySelector('form[data-kind="vault-access"]');if(form){const i=form.querySelector('[name="pass"]');if(i)i.value="";form.querySelector('[data-a="cancel"]')?.click()}};
+  window.skynetPhoneLockVault=()=>{const b=root.querySelector('[data-a="vault-toggle"]');if(b)b.click();const form=root.querySelector('form[data-kind="vault-access"],form[data-kind="chrome-vault-pair"],form[data-kind="finance-access"],form[data-kind="finance-change"],form[data-kind="vault-change-pin"]');if(form){for(const i of form.querySelectorAll('input[type=password]'))i.value="";form.querySelector('[data-a="cancel"]')?.click()}const token=root.querySelector('#sky-form [data-a="chrome-vault-copy"]');if(token){const field=root.querySelector('#sky-form input[readonly]');if(field)field.value='';root.querySelector('#sky-form [data-a="cancel"]')?.click()}};
   window.addEventListener("online",checkConnection);
   window.addEventListener("offline",()=>{reachable=false;schedule()});
   document.addEventListener("visibilitychange",checkConnection);

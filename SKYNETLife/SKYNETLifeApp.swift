@@ -1,6 +1,8 @@
 import SwiftUI
 import Foundation
 import UIKit
+import LocalAuthentication
+import Security
 
 // Native PIN login and authenticated live website presentation; standard TLS validation.
 @main
@@ -37,13 +39,101 @@ enum Theme {
 }
 
 // Cookies exist only in memory for this app session. Default system TLS validation.
-// Do not persist the PIN, API payload, vault or finance data to local storage.
+// Only an explicitly enrolled workspace PIN may be stored in the device-only, Face ID protected Keychain.
+// Vault and finance PINs, session cookies and API data are never persisted here.
 @MainActor
 final class Workspace: ObservableObject {
     @Published private(set) var unlocked = false
     @Published private(set) var busy = false
     @Published private(set) var status = ""
     @Published private(set) var address = UserDefaults.standard.string(forKey: "skynet-ios-server") ?? "https://skynet.tail8c3316.ts.net"
+    @Published var faceIDEnrollmentFailed = false
+    @Published private(set) var faceIDEnabled = UserDefaults.standard.bool(forKey: "skynet-ios-faceid-enrolled")
+    @Published private(set) var faceIDSetupDetail = ""
+    private func checkFaceID(_ context: LAContext) throws {
+        guard let description = Bundle.main.object(forInfoDictionaryKey: "NSFaceIDUsageDescription") as? String,
+              !description.isEmpty else {
+            throw APIError.invalidChange("This build is missing its Face ID usage description. Rebuild SKYNET Life.")
+        }
+        var issue: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &issue),
+              context.biometryType == .faceID else {
+            let detail = issue?.localizedDescription ?? "Face ID is not available on this device."
+            throw APIError.invalidChange(detail + " Check Settings → Face ID & Passcode → Other Apps.")
+        }
+    }
+    var buildLabel: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        return "V" + version + " · Build " + build
+    }
+    private func biometricQuery(_ server: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "net.skynetlife.ios.workspace-faceid",
+         kSecAttrAccount as String: server]
+    }
+    func forgetFaceID() {
+        guard !busy else { return }
+        let result = SecItemDelete(biometricQuery(address) as CFDictionary)
+        guard result == errSecSuccess || result == errSecItemNotFound else {
+            status = "Unable to remove Face ID. Try again."; return
+        }
+        faceIDEnabled = false
+        UserDefaults.standard.removeObject(forKey: "skynet-ios-faceid-enrolled")
+        status = ""
+    }
+    private func enrollFaceID(pin: String) async throws {
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        defer { context.invalidate() }
+        try checkFaceID(context)
+        guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                                localizedReason: "Enable Face ID for SKYNET Life") else {
+            throw APIError.invalidChange("Face ID was not confirmed.")
+        }
+        guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                                                          .biometryCurrentSet, nil) else { throw APIError.invalidChange("Unable to protect the credential with Face ID.") }
+        let query = biometricQuery(address)
+        let deletion = SecItemDelete(query as CFDictionary)
+        guard deletion == errSecSuccess || deletion == errSecItemNotFound else {
+            throw APIError.invalidChange("Unable to replace the Face ID credential.")
+        }
+        var item = query
+        item[kSecAttrAccessControl as String] = access
+        item[kSecValueData as String] = Data(pin.utf8)
+        item[kSecAttrSynchronizable as String] = false
+        let saved = SecItemAdd(item as CFDictionary, nil)
+        guard saved == errSecSuccess else {
+            throw APIError.invalidChange("Unable to save Face ID (Keychain status \(saved)).")
+        }
+        faceIDEnabled = true
+        UserDefaults.standard.set(true, forKey: "skynet-ios-faceid-enrolled")
+    }
+    func unlockWithFaceID() async {
+        guard !busy && !unlocked && faceIDEnabled else { return }
+        busy = true; status = ""; defer { busy = false }
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        defer { context.invalidate() }
+        do {
+            try checkFaceID(context)
+            guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                                   localizedReason: "Unlock SKYNET Life") else { return }
+            var query = biometricQuery(address)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            query[kSecUseAuthenticationContext as String] = context
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+                  let data = result as? Data, let pin = String(data: data, encoding: .utf8) else {
+                throw APIError.invalidChange("Face ID credential unavailable. Disable Face ID and sign in with your PIN to set it up again.")
+            }
+            try await authenticate(pin: pin)
+        } catch {
+            clear()
+            status = error.localizedDescription
+        }
+    }
     private var endpoint: URL?
     private var session: URLSession?
     private var appCookie: HTTPCookie?
@@ -61,7 +151,12 @@ final class Workspace: ObservableObject {
     }
     func saveAddress(_ value: String) throws {
         guard !unlocked && !busy else { throw APIError.invalidChange("Lock the workspace before changing its server.") }
-        address = try validatedAddress(value).absoluteString
+        let newAddress = try validatedAddress(value).absoluteString
+        if newAddress != address {
+            forgetFaceID()
+            guard !faceIDEnabled else { throw APIError.invalidChange("Remove Face ID before changing your server.") }
+        }
+        address = newAddress
         UserDefaults.standard.set(address, forKey:"skynet-ios-server")
         status = ""
     }
@@ -109,14 +204,28 @@ final class Workspace: ObservableObject {
             guard appCookie != nil else{throw APIError.invalidData}
         }
     }
-    func login(pin:String) async {
+    private func authenticate(pin: String, openWorkspace: Bool = true) async throws {
+        try configure()
+        try await request("/login", payload: ["pin":pin])
+        try await request("/api/session")
+        if openWorkspace { unlocked = true }
+    }
+    func login(pin:String, enableFaceID: Bool = false) async {
         guard !busy else{return}
         busy=true;status="";defer{busy=false}
         do {
-            try configure()
-            try await request("/login",payload:["pin":pin])
-            try await request("/api/session")
-            unlocked=true
+            try await authenticate(pin: pin, openWorkspace: false)
+            if enableFaceID {
+                do { try await enrollFaceID(pin: pin) }
+                catch {
+                    // Keep the validated login, but don't claim successful enrollment.
+                    faceIDEnabled = false
+                    UserDefaults.standard.removeObject(forKey: "skynet-ios-faceid-enrolled")
+                    faceIDSetupDetail = error.localizedDescription
+                    faceIDEnrollmentFailed = true
+                }
+            }
+            unlocked = true
         }catch{
             clear();status=error.localizedDescription
         }
@@ -160,6 +269,11 @@ struct RootView: View {
             if model.unlocked { LiveWorkspaceView() } else { LoginView() }
         }
         .background(Theme.bg.ignoresSafeArea())
+        .alert("Face ID setup unsuccessful", isPresented: $model.faceIDEnrollmentFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("You are signed in, but Face ID was not enabled. " + model.faceIDSetupDetail)
+        }
     }
 }
 
@@ -247,6 +361,7 @@ struct LoginView: View {
     @Environment(\.scenePhase) private var phase
     @State private var pin = ""
     @State private var connectionSettings = false
+    @State private var enableFaceID = false
     @AppStorage("skynet-ios-light") private var lightMode = false
     private let keys = ["1","2","3","4","5","6","7","8","9","clear","0","delete"]
     var body: some View {
@@ -266,6 +381,21 @@ struct LoginView: View {
                         Text("LIFE").font(.headline).tracking(6).foregroundStyle(Theme.blue)
                     }
                     VStack(spacing: 14) {
+                        if model.faceIDEnabled {
+                            Button {
+                                pin = ""
+                                Task { await model.unlockWithFaceID() }
+                            } label: {
+                                Label("Unlock with Face ID", systemImage: "faceid").frame(maxWidth: .infinity, minHeight: 44)
+                            }.buttonStyle(.bordered).disabled(model.busy)
+                            Button("Disable Face ID") { model.forgetFaceID(); enableFaceID = false }
+                                .font(.footnote).disabled(model.busy)
+                        } else {
+                            Toggle("Set up Face ID", isOn: $enableFaceID)
+                                .font(.footnote).disabled(model.busy)
+                            Text("Turn this on, then enter your usual login PIN. You will be asked for a Face ID scan.")
+                                .font(.caption).foregroundStyle(Theme.muted)
+                        }
                         Text("Enter your PIN").font(.title3.weight(.semibold))
                         HStack(spacing: 9) {
                             ForEach(0..<8,id: \.self) { position in
@@ -296,7 +426,7 @@ struct LoginView: View {
                         }
                         Button {
                             let input = pin; pin = ""
-                            Task { await model.login(pin: input) }
+                            Task { await model.login(pin: input, enableFaceID: enableFaceID) }
                         } label: {
                             HStack { Spacer(); if model.busy { ProgressView() } else { Label("Unlock",systemImage:"lock.open").bold() }; Spacer() }.padding(10)
                         }.buttonStyle(.borderedProminent).disabled(model.busy || pin.count < 8)
@@ -305,6 +435,7 @@ struct LoginView: View {
                 }.padding(20).frame(maxWidth: 460)
             }.defaultScrollAnchor(.center)
             HStack {
+                Text(model.buildLabel).font(.caption2).foregroundStyle(Theme.muted)
                 Spacer()
                 Button { pin = ""; connectionSettings = true } label: {
                     Label("Connection settings", systemImage: "gearshape").font(.footnote).frame(minHeight:44)
