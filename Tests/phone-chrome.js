@@ -6,8 +6,8 @@
   style.textContent = `
 @media(max-width:700px){
  #sky-life-clean-vault{font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",system-ui,sans-serif;font-size:14px;line-height:1.4}
- #sky-life-clean-vault>main{padding:12px 14px 88px}
- #sky-life-clean-vault #mobile-top{position:static!important;top:auto!important;display:grid;grid-template-columns:minmax(0,1fr) 40px 40px 40px;gap:4px;padding:4px 12px 0!important;background:var(--bg);border-bottom:1px solid var(--line)}
+ #sky-life-clean-vault>main{padding:12px 14px calc(88px + max(env(safe-area-inset-bottom,0px),var(--sky-native-safe-bottom,0px)))}
+ #sky-life-clean-vault #mobile-top{position:static!important;top:auto!important;display:grid;grid-template-columns:minmax(0,1fr) 40px 40px 40px;gap:4px;padding:calc(4px + max(env(safe-area-inset-top,0px),var(--sky-native-safe-top,0px))) 12px 0!important;background:var(--bg);border-bottom:1px solid var(--line)}
  #sky-life-clean-vault #mobile-top .mobile-brand{display:flex!important;gap:6px;min-width:0;letter-spacing:1.5px;font-size:14px;color:var(--ink)}
  #sky-life-clean-vault #mobile-top .mobile-brand b{font-weight:650;white-space:nowrap}
  #sky-life-clean-vault #mobile-top .mobile-brand b span{font-size:12px;font-weight:500}
@@ -46,7 +46,7 @@
  #sky-life-clean-vault .mobile-habit-heading{font-size:16px;color:var(--ink)}
  #sky-life-clean-vault .mobile-habit-metrics .dashboard-number{font-size:24px}
  #sky-life-clean-vault .mobile-habit-row{min-height:44px}
- #sky-life-clean-vault #mobile-nav{padding:6px 7px 7px;background:var(--panel);gap:4px;border-top:1px solid var(--line)}
+ #sky-life-clean-vault #mobile-nav{padding:6px 7px calc(7px + max(env(safe-area-inset-bottom,0px),var(--sky-native-safe-bottom,0px)));background:var(--panel);gap:4px;border-top:1px solid var(--line)}
  #sky-life-clean-vault #mobile-nav .mobile-nav-button{min-height:58px;padding:6px 1px;gap:5px;border-radius:13px;font-size:11px;white-space:normal}
  #sky-life-clean-vault #mobile-nav .mobile-nav-button i{width:25px!important;height:25px!important}
  #sky-life-clean-vault #mobile-top .app-logout i{width:24px!important;height:24px!important}
@@ -121,6 +121,8 @@
     "search":'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
     "sparkles":'<path d="M12 2c0 6 4 10 10 10-6 0-10 4-10 10 0-6-4-10-10-10 6 0 10-4 10-10zM4 2v4M2 4h4"/>',
     "chevron-left":'<path d="m15 5-7 7 7 7"/>',
+    "arrow-left":'<path d="m12 5-7 7 7 7M5 12h14"/>',
+    "flag":'<path d="M5 21V4m0 1h13l-3 4 3 4H5"/>',
     "chevron-right":'<path d="m9 5 7 7-7 7"/>',
     "chevron-up":'<path d="m5 15 7-7 7 7"/>',
     "chevron-down":'<path d="m5 9 7 7 7-7"/>',
@@ -238,7 +240,7 @@
       top.append(label);
     }
     if(top){
-      const label=top.querySelector(".app-page-title");const wanted=titles[title]||title;if(label&&label.textContent!==wanted)label.textContent=wanted;
+      const label=top.querySelector(".app-page-title");const wanted=titles[title]||title;if(label&&!top.querySelector(".mobile-utility")&&label.textContent!==wanted)label.textContent=wanted;
       if(!top.querySelector(".app-logout")){
         const lock=makeButton("",()=>root.querySelector("#sky-lock")?.click());
         lock.className="app-logout";lock.setAttribute("aria-label","Lock and log out");lock.title="Lock and log out";
