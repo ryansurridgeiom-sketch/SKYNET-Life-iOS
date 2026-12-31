@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import WebKit
 import Foundation
+import VisionKit
+import AVFoundation
 
 // The authenticated website is the only editor. The native client keeps the
 // existing PIN screen, secure HTTPS session, privacy cover and iOS file sharing.
@@ -87,6 +89,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetTheme")
         config.userContentController.add(self,name:"skynetExternal")
         config.userContentController.add(self,name:"skynetPhotos")
+        config.userContentController.add(self,name:"skynetBarcode")
         config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
@@ -156,12 +159,15 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillHideNotification, object: nil)
         active = false
+        barcodeController?.finish(nil)
+        barcodeController=nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetTheme")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetExternal")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetPhotos")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetBarcode")
         webView = nil
         downloads.removeAll()
         cleanupFiles()
@@ -176,7 +182,9 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard active, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
-        if message.name=="skynetPhotos",value=="sync",let model,model.unlocked,let presenter {
+        if message.name=="skynetBarcode",value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil,model?.unlocked == true {
+            startBarcode(value)
+        } else if message.name=="skynetPhotos",value=="sync",let model,model.unlocked,let presenter {
             let alert=UIAlertController(title:"Sync camera roll",message:model.photoBackupStatus+"\n\nCheck every accessible original against SKYNET. Existing identical originals are verified without uploading again. New originals are added to the iPhone category. Nothing is deleted. Keep the app unlocked and active on ordinary Wi-Fi. For iCloud originals, Apple controls the download connection; turn off mobile data first if needed.",preferredStyle:.alert)
             alert.addAction(UIAlertAction(title:"Sync local originals",style:.default){_ in model.requestPhotoSync()})
             alert.addAction(UIAlertAction(title:"Sync including iCloud",style:.default){_ in model.requestPhotoSync(includeCloud:true)})
@@ -196,6 +204,35 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             UserDefaults.standard.set(value=="light",forKey:"skynet-ios-light")
         } else if message.name=="skynetExternal", let url=URL(string:value), isLocalService(url) {
             openService(url)
+        }
+    }
+
+    private var barcodeController: BarcodeScannerController?
+    private func startBarcode(_ token: String) {
+        guard barcodeController == nil else { return }
+        let result: (String?) -> Void = { [weak self] code in
+            guard let self else { return }
+            self.barcodeController = nil
+            guard self.active, self.model?.unlocked == true,
+                  let data = try? JSONSerialization.data(withJSONObject: [token, code ?? ""]),
+                  let json = String(data:data,encoding:.utf8) else { return }
+            self.webView?.evaluateJavaScript("window.skynetBarcodeResult?.(..." + json + ")", completionHandler:nil)
+        }
+        guard let presenter, DataScannerViewController.isSupported else { result(nil); return }
+        let launch = { [weak self, weak presenter] in
+            guard let self, let presenter, self.active, self.model?.unlocked == true,
+                  DataScannerViewController.isAvailable else { result(nil); return }
+            let controller = BarcodeScannerController(result: result)
+            self.barcodeController = controller
+            presenter.present(controller,animated:true)
+        }
+        switch AVCaptureDevice.authorizationStatus(for:.video) {
+        case .authorized: launch()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for:.video) { allowed in
+                Task { @MainActor in if allowed { launch() } else { result(nil) } }
+            }
+        default: result(nil)
         }
     }
 
@@ -469,6 +506,15 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
  #sky-life-clean-vault .mobile-widget{padding:11px!important}
 }
 `;
+  style.textContent += `
+@media(max-width:700px){
+ #sky-life-clean-vault.phone-compact.phone-polish.native-phone #mobile-top{padding-top:calc(2px + max(env(safe-area-inset-top,0px),var(--sky-native-safe-top,0px)))!important}
+ #sky-life-clean-vault.phone-compact.phone-polish.native-phone #mobile-top .mobile-utility>button{width:36px!important;min-width:36px!important;height:44px!important;min-height:44px!important;display:grid!important;place-items:center!important;border-radius:12px!important}
+ #sky-life-clean-vault.phone-compact.phone-polish.native-phone #mobile-top .mobile-utility>button svg{width:21px!important;height:21px!important}
+ #sky-life-clean-vault.phone-compact.phone-polish.native-phone #mobile-top .app-page-title{padding-block:2px 9px!important;font-size:17px!important}
+ #sky-life-clean-vault.phone-compact.phone-polish.native-phone .mobile-sheet button{border-radius:11px!important;font-size:13px!important}
+}
+`;
   // Local line icons: no icon CDN, fonts or third-party requests. Keep the
   // original web action/label elements; the masks only replace their glyphs.
   const glyphs = {
@@ -675,4 +721,58 @@ struct PhoneShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems:[url],applicationActivities:nil)
     }
     func updateUIViewController(_ uiViewController:UIActivityViewController,context:Context){}
+}
+
+// On-device VisionKit scanning; only the recognised digits are returned to the trusted web page.
+@MainActor
+final class BarcodeScannerController: UIViewController, DataScannerViewControllerDelegate {
+    private let scanner = DataScannerViewController(recognizedDataTypes:[.barcode(symbologies:[.ean8,.ean13,.upce,.itf14,.code128])],qualityLevel:.balanced,recognizesMultipleItems:false,isHighFrameRateTrackingEnabled:false,isPinchToZoomEnabled:true,isGuidanceEnabled:true,isHighlightingEnabled:true)
+    private var completion: ((String?) -> Void)?
+    init(result:@escaping (String?) -> Void) {
+        completion=result
+        super.init(nibName:nil,bundle:nil)
+        modalPresentationStyle = .fullScreen
+    }
+    required init?(coder:NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        addChild(scanner)
+        scanner.view.translatesAutoresizingMaskIntoConstraints=false
+        view.addSubview(scanner.view)
+        NSLayoutConstraint.activate([scanner.view.leadingAnchor.constraint(equalTo:view.leadingAnchor),scanner.view.trailingAnchor.constraint(equalTo:view.trailingAnchor),scanner.view.topAnchor.constraint(equalTo:view.topAnchor),scanner.view.bottomAnchor.constraint(equalTo:view.bottomAnchor)])
+        scanner.didMove(toParent:self)
+        scanner.delegate=self
+        let close=UIButton(type:.system)
+        close.setTitle("Cancel",for:.normal)
+        close.setTitleColor(.white,for:.normal)
+        close.backgroundColor=UIColor.black.withAlphaComponent(0.8)
+        close.layer.cornerRadius=12
+        close.translatesAutoresizingMaskIntoConstraints=false
+        close.addTarget(self,action:#selector(cancelScan),for:.touchUpInside)
+        view.addSubview(close)
+        NSLayoutConstraint.activate([close.topAnchor.constraint(equalTo:view.safeAreaLayoutGuide.topAnchor,constant:8),close.trailingAnchor.constraint(equalTo:view.trailingAnchor,constant:-16),close.widthAnchor.constraint(equalToConstant:90),close.heightAnchor.constraint(equalToConstant:44)])
+    }
+    override func viewDidAppear(_ animated:Bool) {
+        super.viewDidAppear(animated)
+        do { try scanner.startScanning() } catch { finish(nil) }
+    }
+    override func viewWillDisappear(_ animated:Bool) {
+        scanner.stopScanning()
+        super.viewWillDisappear(animated)
+    }
+    @objc private func cancelScan() { finish(nil) }
+    func dataScanner(_ dataScanner:DataScannerViewController,didAdd addedItems:[RecognizedItem],allItems:[RecognizedItem]) {
+        for item in addedItems {
+            if case .barcode(let barcode) = item, let code=barcode.payloadStringValue,
+               code.range(of:"^[0-9]{8,14}$",options:.regularExpression) != nil { finish(code); return }
+        }
+    }
+    func dataScanner(_ dataScanner:DataScannerViewController,becameUnavailableWithError error:DataScannerViewController.ScanningUnavailable) { finish(nil) }
+    func finish(_ code:String?) {
+        guard let completion else { return }
+        self.completion=nil
+        scanner.stopScanning()
+        dismiss(animated:true) { completion(code) }
+    }
 }
