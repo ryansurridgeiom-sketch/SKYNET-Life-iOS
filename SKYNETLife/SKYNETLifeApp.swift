@@ -5,6 +5,7 @@ import LocalAuthentication
 import Security
 import Photos
 import ImageIO
+import CryptoKit
 
 // Native PIN login and authenticated live website presentation; standard TLS validation.
 @main
@@ -140,6 +141,28 @@ final class Workspace: ObservableObject {
     @Published private(set) var photoBackupStatus = "Not enabled."
     @Published private(set) var photoBackupGeneration = 0
     private var photoBackupRunning = false
+    private var photoSyncRequested = false
+    private var photoSyncIncludeCloud = false
+    private(set) var photoSyncVisible = false
+    var photoWorkRequested: Bool { photoBackupEnabled || photoSyncRequested }
+    func requestPhotoSync(includeCloud: Bool = false) {
+        guard unlocked else { return }
+        photoSyncRequested=true
+        photoSyncIncludeCloud=includeCloud
+        photoSyncVisible=true
+        photoBackupStatus="Preparing full camera-roll check…"
+        photoBackupGeneration+=1
+    }
+    nonisolated private static func photoDigest(_ url: URL) throws -> String {
+        let file=try FileHandle(forReadingFrom:url)
+        defer { try? file.close() }
+        var digest=SHA256()
+        while let data=try file.read(upToCount:1024*1024), !data.isEmpty {
+            try Task.checkCancellation()
+            digest.update(data:data)
+        }
+        return digest.finalize().map { String(format:"%02x",Int($0)) }.joined()
+    }
     private var photoBackupKey: String { "skynet-photo-backup-enabled:" + address }
     func loadPhotoBackupPreference() {
         photoBackupEnabled=UserDefaults.standard.bool(forKey:photoBackupKey)
@@ -148,7 +171,7 @@ final class Workspace: ObservableObject {
         guard unlocked else { return }
         photoBackupEnabled=enabled
         UserDefaults.standard.set(enabled,forKey:photoBackupKey)
-        if !enabled { photoBackupStatus="Disabled." }
+        if !enabled { photoSyncRequested=false;photoSyncIncludeCloud=false;photoBackupGeneration+=1;photoBackupStatus="Disabled." }
     }
     func retryPhotoBackup() {
         guard unlocked,photoBackupEnabled else { return }
@@ -160,17 +183,28 @@ final class Workspace: ObservableObject {
         return "\(info.domain) \(info.code)"
     }
     func recheckPhotoBackup() {
-        guard unlocked,photoBackupEnabled,let base=endpoint else { return }
-        UserDefaults.standard.removeObject(forKey:"skynet-photo-backup-history:"+base.absoluteString)
-        photoBackupGeneration+=1
-        photoBackupStatus="Rechecking all accessible originals."
+        requestPhotoSync()
     }
     func autoBackupPhotos() async {
         while photoBackupRunning && !Task.isCancelled { try? await Task.sleep(nanoseconds: 300_000_000) }
-        guard !Task.isCancelled,unlocked,photoBackupEnabled,!photoBackupRunning,
-              let base=endpoint,let cookie=appCookie else { return }
+        let force=photoSyncRequested
+        let includeCloud=force && photoSyncIncludeCloud
+        guard !Task.isCancelled,unlocked,(photoBackupEnabled || force),!photoBackupRunning,
+              let base=endpoint,let cookie=appCookie,UIApplication.shared.applicationState == .active else { return }
+        photoSyncRequested=false
+        photoSyncIncludeCloud=false
+        photoSyncVisible=force
+        let generation=photoBackupGeneration
         photoBackupRunning=true
-        defer { photoBackupRunning=false }
+        defer {
+            photoBackupRunning=false
+            if force && (Task.isCancelled || UIApplication.shared.applicationState != .active) && generation == photoBackupGeneration && unlocked {
+                photoBackupStatus="Sync interrupted. Start another sync to finish checking."
+            }
+        }
+        func canContinue() -> Bool {
+            !Task.isCancelled && unlocked && (photoBackupEnabled || force) && endpoint==base && generation==photoBackupGeneration && UIApplication.shared.applicationState == .active
+        }
         let config=URLSessionConfiguration.ephemeral
         config.allowsCellularAccess=false
         config.allowsExpensiveNetworkAccess=false
@@ -185,7 +219,7 @@ final class Workspace: ObservableObject {
         guard permission == .authorized || permission == .limited else {
             photoBackupStatus="Photo permission denied. Check iPhone Settings.";return
         }
-        guard !Task.isCancelled,unlocked,photoBackupEnabled,endpoint==base else { return }
+        guard canContinue() else { return }
         // Check the actual backup connection before exporting any originals.
         photoBackupStatus="Checking secure backup connection…"
         do {
@@ -196,7 +230,7 @@ final class Workspace: ObservableObject {
             check.allowsExpensiveNetworkAccess=false
             check.allowsConstrainedNetworkAccess=false
             let (data,response)=try await uploader.data(for:check)
-            guard !Task.isCancelled,unlocked,photoBackupEnabled,endpoint==base else { return }
+            guard canContinue() else { return }
             guard let http=response as? HTTPURLResponse else {
                 photoBackupStatus="Paused: invalid response from SKYNET.";return
             }
@@ -217,29 +251,30 @@ final class Workspace: ObservableObject {
         let options=PHFetchOptions()
         options.sortDescriptors=[NSSortDescriptor(key:"creationDate",ascending:false)]
         let assets=PHAsset.fetchAssets(with:options)
-        let historyKey="skynet-photo-backup-history:"+base.absoluteString
+        let historyKey="skynet-photo-backup-history-v2:"+base.absoluteString
         var completed=Set(UserDefaults.standard.stringArray(forKey:historyKey) ?? [])
-        var uploaded=0,skipped=0,unavailable=0,rejected=0,already=0,uploadErrors=0,consecutiveErrors=0
+        var uploaded=0,matched=0,skipped=0,unavailable=0,rejected=0,already=0,uploadErrors=0,consecutiveErrors=0
         var lastIssue=""
+        var unavailableNames:[String]=[]
         func counts() -> String {
-            "\(uploaded) verified this run · \(already) previously acknowledged · \(unavailable) unavailable · \(skipped) skipped · \(rejected) rejected · \(uploadErrors) upload errors."
+            "\(uploaded) new originals · \(matched) existing originals verified · \(already) previously acknowledged · \(unavailable) unavailable · \(skipped) skipped · \(rejected) rejected · \(uploadErrors) upload errors."
         }
         photoBackupStatus="Checking \(assets.count) accessible assets…"
         for index in 0..<assets.count {
-            if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base || UIApplication.shared.applicationState != .active { break }
+            if !canContinue() { break }
             let asset=assets.object(at:index)
             for resource in PHAssetResource.assetResources(for:asset) {
                 guard [.photo,.video,.alternatePhoto,.pairedVideo].contains(resource.type) else { continue }
-                if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base || UIApplication.shared.applicationState != .active { break }
+                if !canContinue() { break }
                 let name=resource.originalFilename
                 let ext=(name as NSString).pathExtension.lowercased()
                 guard ["jpg","jpeg","png","gif","webp","heic","heif","tif","tiff","raf","dng","mp4","mov","m4v"].contains(ext) else { skipped+=1; continue }
                 let key=asset.localIdentifier+"|"+String(resource.type.rawValue)+"|"+name
-                if completed.contains(key) { already+=1;continue }
+                if !force && completed.contains(key) { already+=1;continue }
                 let temp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 do {
                     defer { try? FileManager.default.removeItem(at:temp) }
-                    let opt=PHAssetResourceRequestOptions();opt.isNetworkAccessAllowed=false
+                    let opt=PHAssetResourceRequestOptions();opt.isNetworkAccessAllowed=includeCloud
                     do {
                         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
                             PHAssetResourceManager.default().writeData(for:resource,toFile:temp,options:opt) { error in
@@ -247,17 +282,48 @@ final class Workspace: ObservableObject {
                             }
                         }
                     } catch {
-                        if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base { return }
-                        // iCloud-only or otherwise unreadable originals are not transport failures.
+                        if !canContinue() { return }
+                        // Unreadable originals are not transport failures.
                         // Never mark these acknowledged, so another run can retry them.
                         unavailable+=1
-                        lastIssue="Original unavailable (\(photoBackupErrorCode(error)))."
+                        if unavailableNames.count<8 { unavailableNames.append(name) }
+                        lastIssue="Original unavailable: \(name) (\(photoBackupErrorCode(error)))."
                         photoBackupStatus=counts()+" "+lastIssue
                         continue
                     }
-                    if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base || UIApplication.shared.applicationState != .active { return }
+                    if !canContinue() { return }
                     let size=try temp.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
                     guard size>0,size<=1024*1024*1024 else { skipped+=1;continue }
+                    // A forced sync ignores local acknowledgement history and checks real original bytes.
+                    let hashTask=Task.detached(priority:.utility) { try Self.photoDigest(temp) }
+                    let checksum=try await withTaskCancellationHandler(operation:{ try await hashTask.value },onCancel:{ hashTask.cancel() })
+                    guard canContinue() else { return }
+                    var lookup=URLRequest(url:base.appendingPathComponent("api/photos/sync-check"))
+                    lookup.httpMethod="POST"
+                    lookup.allowsCellularAccess=false
+                    lookup.allowsExpensiveNetworkAccess=false
+                    lookup.allowsConstrainedNetworkAccess=false
+                    lookup.setValue("application/json",forHTTPHeaderField:"Content-Type")
+                    lookup.setValue("1",forHTTPHeaderField:"X-Skynet")
+                    lookup.setValue(base.absoluteString,forHTTPHeaderField:"Origin")
+                    lookup.setValue(cookie.name+"="+cookie.value,forHTTPHeaderField:"Cookie")
+                    lookup.httpBody=try JSONSerialization.data(withJSONObject:["sha256":checksum,"size":size])
+                    let (checkBytes,checkResponse)=try await uploader.data(for:lookup)
+                    guard canContinue() else { return }
+                    guard let checkHTTP=checkResponse as? HTTPURLResponse else { throw APIError.invalidData }
+                    guard checkHTTP.statusCode==200 else {
+                        let reason=checkHTTP.statusCode==404 ? "Update SKYNET server to V2.0.26 first." : "Server original check returned HTTP \(checkHTTP.statusCode)."
+                        photoBackupStatus="Paused: "+reason+" "+counts();return
+                    }
+                    guard let checkObject=try JSONSerialization.jsonObject(with:checkBytes) as? [String:Any],
+                          let exists=checkObject["matched"] as? Bool else { throw APIError.invalidData }
+                    if exists {
+                        guard let id=checkObject["id"] as? String,!id.isEmpty,checkObject["iphoneSync"] as? Bool == true else { throw APIError.invalidData }
+                        completed.insert(key)
+                        UserDefaults.standard.set(Array(completed),forKey:historyKey)
+                        matched+=1;consecutiveErrors=0;photoBackupStatus=counts()
+                        continue
+                    }
                     guard let encoded=name.addingPercentEncoding(withAllowedCharacters:.alphanumerics.union(CharacterSet(charactersIn:"-._~"))) else { skipped+=1;continue }
                     var request=URLRequest(url:base.appendingPathComponent("api/photos/upload"))
                     request.httpMethod="POST"
@@ -269,6 +335,7 @@ final class Workspace: ObservableObject {
                     request.setValue(base.absoluteString,forHTTPHeaderField:"Origin")
                     request.setValue(cookie.name+"="+cookie.value,forHTTPHeaderField:"Cookie")
                     request.setValue(encoded,forHTTPHeaderField:"X-File-Name")
+                    request.setValue("iphone-sync",forHTTPHeaderField:"X-Photo-Source")
                     if let date=asset.creationDate { request.setValue(ISO8601DateFormatter().string(from:date),forHTTPHeaderField:"X-Photo-Taken") }
                     var details:[String:Any]=[:]
                     if let location=asset.location {
@@ -305,11 +372,11 @@ final class Workspace: ObservableObject {
                         if consecutiveErrors>=3 { photoBackupStatus="Paused after three consecutive server errors. "+photoBackupStatus;return }
                         continue
                     }
-                    guard let obj=try JSONSerialization.jsonObject(with:bytes) as? [String:Any],obj["id"] as? String != nil else { throw APIError.invalidData }
-                    if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base { return }
+                    guard let obj=try JSONSerialization.jsonObject(with:bytes) as? [String:Any],obj["id"] as? String != nil,obj["iphoneSync"] as? Bool == true else { throw APIError.invalidData }
+                    if !canContinue() { return }
                     completed.insert(key)
                     UserDefaults.standard.set(Array(completed),forKey:historyKey)
-                    uploaded+=1;consecutiveErrors=0;photoBackupStatus=counts()
+                    if obj["duplicate"] as? Bool == true { matched+=1 } else { uploaded+=1 };consecutiveErrors=0;photoBackupStatus=counts()
                 } catch {
                     if Task.isCancelled { return }
                     consecutiveErrors+=1;uploadErrors+=1
@@ -319,9 +386,11 @@ final class Workspace: ObservableObject {
                 }
             }
         }
-        if !Task.isCancelled && unlocked && photoBackupEnabled && endpoint==base && UIApplication.shared.applicationState == .active {
+        if canContinue() {
             photoBackupStatus="Scan finished: "+counts()
             if !lastIssue.isEmpty { photoBackupStatus+=" Last issue: "+lastIssue }
+            if !unavailableNames.isEmpty { photoBackupStatus+=" Unavailable: "+unavailableNames.joined(separator:", ")+(unavailable>unavailableNames.count ? " and more." : ".") }
+            if permission == .limited { photoBackupStatus+=" Limited Photos access: not the entire camera roll." }
             if unavailable>0 || rejected>0 || skipped>0 || uploadErrors>0 {
                 photoBackupStatus+=" Not all files are backed up."
             }
@@ -438,6 +507,7 @@ final class Workspace: ObservableObject {
     }
     private func clear() {
         unlocked=false
+        photoSyncRequested=false;photoSyncIncludeCloud=false;photoSyncVisible=false
         session?.invalidateAndCancel()
         session=nil;endpoint=nil;appCookie=nil
     }

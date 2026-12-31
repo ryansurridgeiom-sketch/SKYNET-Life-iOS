@@ -36,8 +36,11 @@ struct LiveWorkspaceView: View {
         .background(Theme.bg.ignoresSafeArea())
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .task { browser.start(model) }
-        .task(id: "\(model.photoBackupEnabled && phase == .active)-\(model.photoBackupGeneration)") {
-            if model.photoBackupEnabled && phase == .active { await model.autoBackupPhotos() }
+        .task(id: "\(model.photoBackupEnabled)-\(phase == .active)-\(model.photoBackupGeneration)") {
+            if model.photoWorkRequested && phase == .active { await model.autoBackupPhotos() }
+        }
+        .onChange(of: model.photoBackupStatus) { _, status in
+            if model.photoSyncVisible { browser.updatePhotoSyncStatus(status) }
         }
         .onChange(of: phase) { _, next in
             if next != .active { browser.lockVault() }
@@ -84,6 +87,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetTheme")
         config.userContentController.add(self,name:"skynetExternal")
         config.userContentController.add(self,name:"skynetPhotos")
+        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -163,16 +167,28 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         cleanupFiles()
     }
 
+    func updatePhotoSyncStatus(_ status: String) {
+        guard active,let webView,trusted(webView.url),
+            let bytes=try? JSONEncoder().encode(status),let literal=String(data:bytes,encoding:.utf8) else { return }
+        let finished=status.hasPrefix("Scan finished:") || status.hasPrefix("Paused:") || status.hasPrefix("Paused after") || status.hasPrefix("Sync interrupted") || status.hasPrefix("Photo permission denied")
+        webView.evaluateJavaScript("window.skynetPhotoSyncUpdate?.("+literal+","+(finished ? "true" : "false")+")",completionHandler:nil)
+    }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard active, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
-        if message.name=="skynetPhotos", value=="settings", let model, model.unlocked, let presenter {
+        if message.name=="skynetPhotos",value=="sync",let model,model.unlocked,let presenter {
+            let alert=UIAlertController(title:"Sync camera roll",message:model.photoBackupStatus+"\n\nCheck every accessible original against SKYNET. Existing identical originals are verified without uploading again. New originals are added to the iPhone category. Nothing is deleted. Keep the app unlocked and active on ordinary Wi-Fi. For iCloud originals, Apple controls the download connection; turn off mobile data first if needed.",preferredStyle:.alert)
+            alert.addAction(UIAlertAction(title:"Sync local originals",style:.default){_ in model.requestPhotoSync()})
+            alert.addAction(UIAlertAction(title:"Sync including iCloud",style:.default){_ in model.requestPhotoSync(includeCloud:true)})
+            alert.addAction(UIAlertAction(title:"Close",style:.cancel))
+            presenter.present(alert,animated:true)
+        } else if message.name=="skynetPhotos", value=="settings", let model, model.unlocked, let presenter {
             let enabled=model.photoBackupEnabled
-            let alert=UIAlertController(title:"iPhone photo backup",message:model.photoBackupStatus+"\n\nBack up accessible original photos and videos while SKYNET Life is unlocked and active, on ordinary Wi-Fi (not cellular, hotspot or Low Data Mode). iCloud-only items are skipped and retried on future runs. Nothing is removed from your phone.",preferredStyle:.alert)
+            let alert=UIAlertController(title:"iPhone photo backup",message:model.photoBackupStatus+"\n\nBack up accessible original photos and videos while SKYNET Life is unlocked and active, on ordinary Wi-Fi (not cellular, hotspot or Low Data Mode). Automatic runs skip iCloud-only items. Use Sync camera roll to explicitly include iCloud. Nothing is removed from your phone.",preferredStyle:.alert)
             alert.addAction(UIAlertAction(title:enabled ? "Turn off" : "Enable automatic backup",style:.default){_ in model.setPhotoBackup(!enabled)})
             if enabled {
                 alert.addAction(UIAlertAction(title:"Retry now",style:.default){_ in model.retryPhotoBackup()})
-                alert.addAction(UIAlertAction(title:"Recheck all originals",style:.default){_ in model.recheckPhotoBackup()})
+                alert.addAction(UIAlertAction(title:"Recheck all local originals",style:.default){_ in model.recheckPhotoBackup()})
             }
             alert.addAction(UIAlertAction(title:"Close",style:.cancel))
             presenter.present(alert,animated:true)
