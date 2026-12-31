@@ -150,6 +150,15 @@ final class Workspace: ObservableObject {
         UserDefaults.standard.set(enabled,forKey:photoBackupKey)
         if !enabled { photoBackupStatus="Disabled." }
     }
+    func retryPhotoBackup() {
+        guard unlocked,photoBackupEnabled else { return }
+        photoBackupGeneration+=1
+        photoBackupStatus="Retrying without clearing previously acknowledged originals."
+    }
+    private func photoBackupErrorCode(_ error: Error) -> String {
+        let info=error as NSError
+        return "\(info.domain) \(info.code)"
+    }
     func recheckPhotoBackup() {
         guard unlocked,photoBackupEnabled,let base=endpoint else { return }
         UserDefaults.standard.removeObject(forKey:"skynet-photo-backup-history:"+base.absoluteString)
@@ -165,6 +174,9 @@ final class Workspace: ObservableObject {
         let config=URLSessionConfiguration.ephemeral
         config.allowsCellularAccess=false
         config.allowsExpensiveNetworkAccess=false
+        config.allowsConstrainedNetworkAccess=false
+        config.httpShouldSetCookies=false
+        config.httpCookieStorage=nil
         config.timeoutIntervalForRequest=60
         config.timeoutIntervalForResource=1800
         let uploader=URLSession(configuration:config,delegate:NoRedirects(),delegateQueue:nil)
@@ -174,10 +186,44 @@ final class Workspace: ObservableObject {
             photoBackupStatus="Photo permission denied. Check iPhone Settings.";return
         }
         guard !Task.isCancelled,unlocked,photoBackupEnabled,endpoint==base else { return }
-        let assets=PHAsset.fetchAssets(with:nil)
+        // Check the actual backup connection before exporting any originals.
+        photoBackupStatus="Checking secure backup connection…"
+        do {
+            var check=URLRequest(url:base.appendingPathComponent("api/session"))
+            check.setValue(cookie.name+"="+cookie.value,forHTTPHeaderField:"Cookie")
+            check.cachePolicy = .reloadIgnoringLocalCacheData
+            check.allowsCellularAccess=false
+            check.allowsExpensiveNetworkAccess=false
+            check.allowsConstrainedNetworkAccess=false
+            let (data,response)=try await uploader.data(for:check)
+            guard !Task.isCancelled,unlocked,photoBackupEnabled,endpoint==base else { return }
+            guard let http=response as? HTTPURLResponse else {
+                photoBackupStatus="Paused: invalid response from SKYNET.";return
+            }
+            if http.statusCode==401 {
+                photoBackupStatus="Paused: session expired. Lock and unlock SKYNET Life.";return
+            }
+            guard http.statusCode==200,
+                  let result=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  result["ok"] as? Bool == true else {
+                photoBackupStatus="Paused: backup connection returned HTTP \(http.statusCode).";return
+            }
+        } catch {
+            if !Task.isCancelled {
+                photoBackupStatus="Paused: cannot reach SKYNET using the backup connection (\(photoBackupErrorCode(error))). Use ordinary Wi-Fi, disable Low Data Mode on that Wi-Fi if enabled, and check Tailscale."
+            }
+            return
+        }
+        let options=PHFetchOptions()
+        options.sortDescriptors=[NSSortDescriptor(key:"creationDate",ascending:false)]
+        let assets=PHAsset.fetchAssets(with:options)
         let historyKey="skynet-photo-backup-history:"+base.absoluteString
         var completed=Set(UserDefaults.standard.stringArray(forKey:historyKey) ?? [])
-        var uploaded=0,skipped=0,failed=0
+        var uploaded=0,skipped=0,unavailable=0,rejected=0,already=0,uploadErrors=0,consecutiveErrors=0
+        var lastIssue=""
+        func counts() -> String {
+            "\(uploaded) verified this run · \(already) previously acknowledged · \(unavailable) unavailable · \(skipped) skipped · \(rejected) rejected · \(uploadErrors) upload errors."
+        }
         photoBackupStatus="Checking \(assets.count) accessible assets…"
         for index in 0..<assets.count {
             if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base || UIApplication.shared.applicationState != .active { break }
@@ -189,15 +235,25 @@ final class Workspace: ObservableObject {
                 let ext=(name as NSString).pathExtension.lowercased()
                 guard ["jpg","jpeg","png","gif","webp","heic","heif","tif","tiff","raf","dng","mp4","mov","m4v"].contains(ext) else { skipped+=1; continue }
                 let key=asset.localIdentifier+"|"+String(resource.type.rawValue)+"|"+name
-                if completed.contains(key) { continue }
+                if completed.contains(key) { already+=1;continue }
                 let temp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 do {
                     defer { try? FileManager.default.removeItem(at:temp) }
                     let opt=PHAssetResourceRequestOptions();opt.isNetworkAccessAllowed=false
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
-                        PHAssetResourceManager.default().writeData(for:resource,toFile:temp,options:opt) { error in
-                            if let error { continuation.resume(throwing:error) } else { continuation.resume() }
+                    do {
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
+                            PHAssetResourceManager.default().writeData(for:resource,toFile:temp,options:opt) { error in
+                                if let error { continuation.resume(throwing:error) } else { continuation.resume() }
+                            }
                         }
+                    } catch {
+                        if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base { return }
+                        // iCloud-only or otherwise unreadable originals are not transport failures.
+                        // Never mark these acknowledged, so another run can retry them.
+                        unavailable+=1
+                        lastIssue="Original unavailable (\(photoBackupErrorCode(error)))."
+                        photoBackupStatus=counts()+" "+lastIssue
+                        continue
                     }
                     if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base || UIApplication.shared.applicationState != .active { return }
                     let size=try temp.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
@@ -205,6 +261,9 @@ final class Workspace: ObservableObject {
                     guard let encoded=name.addingPercentEncoding(withAllowedCharacters:.alphanumerics.union(CharacterSet(charactersIn:"-._~"))) else { skipped+=1;continue }
                     var request=URLRequest(url:base.appendingPathComponent("api/photos/upload"))
                     request.httpMethod="POST"
+                    request.allowsCellularAccess=false
+                    request.allowsExpensiveNetworkAccess=false
+                    request.allowsConstrainedNetworkAccess=false
                     request.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
                     request.setValue("1",forHTTPHeaderField:"X-Skynet")
                     request.setValue(base.absoluteString,forHTTPHeaderField:"Origin")
@@ -230,22 +289,43 @@ final class Workspace: ObservableObject {
                     if !details.isEmpty,let data=try? JSONSerialization.data(withJSONObject:details) { request.setValue(data.base64EncodedString(),forHTTPHeaderField:"X-Photo-Metadata") }
                     let (bytes,response)=try await uploader.upload(for:request,fromFile:temp)
                     guard let http=response as? HTTPURLResponse else { throw APIError.invalidData }
-                    if http.statusCode==401 || http.statusCode==413 {
-                        photoBackupStatus=http.statusCode==401 ? "Session expired. Unlock again to resume." : "Server photo limit reached.";return
+                    if [401,403,413].contains(http.statusCode) {
+                        let reason = http.statusCode==401 ? "Session expired. Lock and unlock." : http.statusCode==403 ? "Server rejected the authenticated upload (HTTP 403)." : "Server photo limit or free-space reserve reached (HTTP 413)."
+                        photoBackupStatus="Paused: "+reason+" "+counts();return
                     }
-                    guard [200,201].contains(http.statusCode),let obj=try JSONSerialization.jsonObject(with:bytes) as? [String:Any],obj["id"] as? String != nil else { throw APIError.invalidData }
+                    if [400,415].contains(http.statusCode) {
+                        rejected+=1;consecutiveErrors=0
+                        lastIssue="Server rejected an individual file (HTTP \(http.statusCode))."
+                        photoBackupStatus=counts()+" "+lastIssue;continue
+                    }
+                    guard [200,201].contains(http.statusCode) else {
+                        consecutiveErrors+=1;uploadErrors+=1
+                        lastIssue="Server upload returned HTTP \(http.statusCode)."
+                        photoBackupStatus=counts()+" "+lastIssue
+                        if consecutiveErrors>=3 { photoBackupStatus="Paused after three consecutive server errors. "+photoBackupStatus;return }
+                        continue
+                    }
+                    guard let obj=try JSONSerialization.jsonObject(with:bytes) as? [String:Any],obj["id"] as? String != nil else { throw APIError.invalidData }
                     if Task.isCancelled || !unlocked || !photoBackupEnabled || endpoint != base { return }
                     completed.insert(key)
                     UserDefaults.standard.set(Array(completed),forKey:historyKey)
-                    uploaded+=1;photoBackupStatus="\(uploaded) originals verified · \(skipped) skipped · \(failed) unavailable."
+                    uploaded+=1;consecutiveErrors=0;photoBackupStatus=counts()
                 } catch {
                     if Task.isCancelled { return }
-                    failed+=1
-                    if failed>=3 { photoBackupStatus="Paused after three unavailable files or connection errors. Reopen the app to retry.";return }
+                    consecutiveErrors+=1;uploadErrors+=1
+                    lastIssue="Upload or local file error (\(photoBackupErrorCode(error)))."
+                    photoBackupStatus=counts()+" "+lastIssue
+                    if consecutiveErrors>=3 { photoBackupStatus="Paused after three consecutive upload errors. "+photoBackupStatus;return }
                 }
             }
         }
-        if !Task.isCancelled { photoBackupStatus="Finished: \(uploaded) verified · \(skipped) skipped · \(failed) unavailable." }
+        if !Task.isCancelled && unlocked && photoBackupEnabled && endpoint==base && UIApplication.shared.applicationState == .active {
+            photoBackupStatus="Scan finished: "+counts()
+            if !lastIssue.isEmpty { photoBackupStatus+=" Last issue: "+lastIssue }
+            if unavailable>0 || rejected>0 || skipped>0 || uploadErrors>0 {
+                photoBackupStatus+=" Not all files are backed up."
+            }
+        }
     }
 
     private var endpoint: URL?

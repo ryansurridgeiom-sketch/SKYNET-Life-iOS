@@ -168,9 +168,12 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
               trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
         if message.name=="skynetPhotos", value=="settings", let model, model.unlocked, let presenter {
             let enabled=model.photoBackupEnabled
-            let alert=UIAlertController(title:"iPhone photo backup",message:model.photoBackupStatus+"\n\nBack up accessible original photos and videos while SKYNET Life is unlocked and active, on a non-cellular connection. iCloud-only items may be skipped. Nothing is removed from your phone.",preferredStyle:.alert)
+            let alert=UIAlertController(title:"iPhone photo backup",message:model.photoBackupStatus+"\n\nBack up accessible original photos and videos while SKYNET Life is unlocked and active, on ordinary Wi-Fi (not cellular, hotspot or Low Data Mode). iCloud-only items are skipped and retried on future runs. Nothing is removed from your phone.",preferredStyle:.alert)
             alert.addAction(UIAlertAction(title:enabled ? "Turn off" : "Enable automatic backup",style:.default){_ in model.setPhotoBackup(!enabled)})
-            if enabled { alert.addAction(UIAlertAction(title:"Recheck all originals",style:.default){_ in model.recheckPhotoBackup()}) }
+            if enabled {
+                alert.addAction(UIAlertAction(title:"Retry now",style:.default){_ in model.retryPhotoBackup()})
+                alert.addAction(UIAlertAction(title:"Recheck all originals",style:.default){_ in model.recheckPhotoBackup()})
+            }
             alert.addAction(UIAlertAction(title:"Close",style:.cancel))
             presenter.present(alert,animated:true)
         } else if message.name=="skynetTheme", value=="dark" || value=="light" {
