@@ -36,6 +36,9 @@ struct LiveWorkspaceView: View {
         .background(Theme.bg.ignoresSafeArea())
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .task { browser.start(model) }
+        .task(id: "\(model.photoBackupEnabled && phase == .active)-\(model.photoBackupGeneration)") {
+            if model.photoBackupEnabled && phase == .active { await model.autoBackupPhotos() }
+        }
         .onChange(of: phase) { _, next in
             if next != .active { browser.lockVault() }
             else { browser.returnToForeground() }
@@ -80,6 +83,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.userContentController.add(self,name:"skynetTheme")
         config.userContentController.add(self,name:"skynetExternal")
+        config.userContentController.add(self,name:"skynetPhotos")
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -153,6 +157,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView?.uiDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetTheme")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetExternal")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetPhotos")
         webView = nil
         downloads.removeAll()
         cleanupFiles()
@@ -161,7 +166,14 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard active, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
-        if message.name=="skynetTheme", value=="dark" || value=="light" {
+        if message.name=="skynetPhotos", value=="settings", let model, model.unlocked, let presenter {
+            let enabled=model.photoBackupEnabled
+            let alert=UIAlertController(title:"iPhone photo backup",message:model.photoBackupStatus+"\n\nBack up accessible original photos and videos while SKYNET Life is unlocked and active, on a non-cellular connection. iCloud-only items may be skipped. Nothing is removed from your phone.",preferredStyle:.alert)
+            alert.addAction(UIAlertAction(title:enabled ? "Turn off" : "Enable automatic backup",style:.default){_ in model.setPhotoBackup(!enabled)})
+            if enabled { alert.addAction(UIAlertAction(title:"Recheck all originals",style:.default){_ in model.recheckPhotoBackup()}) }
+            alert.addAction(UIAlertAction(title:"Close",style:.cancel))
+            presenter.present(alert,animated:true)
+        } else if message.name=="skynetTheme", value=="dark" || value=="light" {
             UserDefaults.standard.set(value=="light",forKey:"skynet-ios-light")
         } else if message.name=="skynetExternal", let url=URL(string:value), isLocalService(url) {
             openService(url)
