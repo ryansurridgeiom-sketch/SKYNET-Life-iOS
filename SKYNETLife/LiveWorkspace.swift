@@ -3,6 +3,8 @@ import UIKit
 import WebKit
 import Foundation
 import AVFoundation
+import Vision
+import ImageIO
 
 // The authenticated website is the only editor. The native client keeps the
 // existing PIN screen, secure HTTPS session, privacy cover and iOS file sharing.
@@ -61,7 +63,7 @@ struct PhoneWebSurface: UIViewRepresentable {
 }
 
 @MainActor
-final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
+final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
     @Published private(set) var webView: WKWebView?
     @Published var error: String?
     @Published var shared: PhoneSharedFile?
@@ -89,7 +91,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetExternal")
         config.userContentController.add(self,name:"skynetPhotos")
         config.userContentController.add(self,name:"skynetBarcode")
-        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        config.userContentController.add(self,name:"skynetNutritionLabel")
+        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -158,6 +161,9 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillHideNotification, object: nil)
         active = false
+        labelRequest = nil
+        labelPicker?.dismiss(animated: false)
+        labelPicker = nil
         barcodeController?.finish(nil)
         barcodeController=nil
         barcodeRequest=nil
@@ -168,6 +174,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetExternal")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetPhotos")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetBarcode")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNutritionLabel")
         webView = nil
         downloads.removeAll()
         cleanupFiles()
@@ -184,6 +191,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
               trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
         if message.name=="skynetBarcode",value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil,model?.unlocked == true {
             startBarcode(value)
+        } else if message.name=="skynetNutritionLabel", value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil, model?.unlocked == true {
+            startNutritionLabel(value)
         } else if message.name=="skynetPhotos",value=="sync",let model,model.unlocked,let presenter {
             let alert=UIAlertController(title:"Sync camera roll",message:model.photoBackupStatus+"\n\nCheck every accessible original against SKYNET. Existing identical originals are verified without uploading again. New originals are added to the iPhone category. Nothing is deleted. Keep the app unlocked and active on ordinary Wi-Fi. For iCloud originals, Apple controls the download connection; turn off mobile data first if needed.",preferredStyle:.alert)
             alert.addAction(UIAlertAction(title:"Sync local originals",style:.default){_ in model.requestPhotoSync()})
@@ -216,7 +225,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView.evaluateJavaScript("window." + name + "?.(..." + json + ")", completionHandler: nil)
     }
     private func startBarcode(_ token: String) {
-        guard barcodeRequest == nil else {
+        guard barcodeRequest == nil, labelRequest == nil else {
             barcodeEvent("skynetBarcodeResult", [token, "", "Camera already in use. Cancel the existing scan first."])
             return
         }
@@ -254,6 +263,119 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         case .denied: result(nil, "Camera access denied. Enable Camera in iPhone Settings > Apps > SKYNET Life.")
         case .restricted: result(nil, "Camera access is restricted by iPhone settings.")
         @unknown default: result(nil, "Camera unavailable. Try manual barcode lookup.")
+        }
+    }
+
+    // Photos remain in memory. Vision reads text on the phone; only recognized
+    // text returns to the trusted website for user review, never the image.
+    private var labelRequest: String?
+    private var labelPicker: UIImagePickerController?
+
+    private func startNutritionLabel(_ token: String) {
+        guard labelRequest == nil, barcodeRequest == nil else {
+            barcodeEvent("skynetLabelResult", [token, "", "Camera is already in use."])
+            return
+        }
+        labelRequest = token
+        barcodeEvent("skynetLabelStarted", [token])
+        let launch = { [weak self] in
+            guard let self, self.active, self.model?.unlocked == true, self.labelRequest == token else { return }
+            guard UIImagePickerController.isSourceTypeAvailable(.camera), let host = self.presenter,
+                  !host.isBeingDismissed, !host.isBeingPresented else {
+                self.finishLabel(token, "", "Camera unavailable. Enter the wrapper values manually.")
+                return
+            }
+            let picker = UIImagePickerController()
+            picker.sourceType = .camera
+            picker.mediaTypes = ["public.image"]
+            picker.cameraCaptureMode = .photo
+            if UIImagePickerController.isCameraDeviceAvailable(.rear) { picker.cameraDevice = .rear }
+            picker.allowsEditing = false
+            picker.modalPresentationStyle = .fullScreen
+            picker.delegate = self
+            self.labelPicker = picker
+            host.present(picker, animated: true)
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: launch()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { allowed in
+                Task { @MainActor [weak self] in
+                    guard let self, self.labelRequest == token else { return }
+                    if allowed { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { launch() } }
+                    else { self.finishLabel(token, "", "Camera permission denied. Enable Camera in iPhone Settings.") }
+                }
+            }
+        case .denied, .restricted: finishLabel(token, "", "Camera permission unavailable. Check iPhone Settings.")
+        @unknown default: finishLabel(token, "", "Camera unavailable.")
+        }
+    }
+
+    private func finishLabel(_ token: String, _ text: String, _ message: String) {
+        guard labelRequest == token else { return }
+        labelRequest = nil
+        labelPicker = nil
+        barcodeEvent("skynetLabelResult", [token, text, message])
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        guard picker === labelPicker, let token = labelRequest else { return }
+        picker.dismiss(animated: true) { [weak self] in
+            self?.finishLabel(token, "", "Nutrition label scan cancelled.")
+        }
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        guard picker === labelPicker, let token = labelRequest else { return }
+        guard let photo = info[.originalImage] as? UIImage, let pixels = photo.cgImage else {
+            picker.dismiss(animated: true) { [weak self] in self?.finishLabel(token, "", "Unable to read photo. Try again.") }
+            return
+        }
+        let orientation: CGImagePropertyOrientation
+        switch photo.imageOrientation {
+        case .up: orientation = .up
+        case .down: orientation = .down
+        case .left: orientation = .left
+        case .right: orientation = .right
+        case .upMirrored: orientation = .upMirrored
+        case .downMirrored: orientation = .downMirrored
+        case .leftMirrored: orientation = .leftMirrored
+        case .rightMirrored: orientation = .rightMirrored
+        @unknown default: orientation = .up
+        }
+        picker.dismiss(animated: true) { [weak self] in
+            guard let self, self.labelRequest == token else { return }
+            self.labelPicker = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = .accurate
+                    request.recognitionLanguages = ["en-US"]
+                    request.usesLanguageCorrection = false
+                    try VNImageRequestHandler(cgImage: pixels, orientation: orientation, options: [:]).perform([request])
+                    // Vision may return separate text boxes for table cells. Rejoin
+                    // nearby vertical centres, then sort cells left to right.
+                    let cells = (request.results ?? []).compactMap { observation -> (String, CGRect)? in
+                        guard let candidate = observation.topCandidates(1).first, candidate.confidence >= 0.35 else { return nil }
+                        return (candidate.string, observation.boundingBox)
+                    }.sorted { $0.1.midY > $1.1.midY }
+                    var rows: [[(String, CGRect)]] = []
+                    for cell in cells.prefix(300) {
+                        if let i = rows.indices.last, let first = rows[i].first,
+                           abs(first.1.midY - cell.1.midY) <= max(0.003, min(first.1.height, cell.1.height) * 0.55) {
+                            rows[i].append(cell)
+                        } else { rows.append([cell]) }
+                    }
+                    let text = rows.map { row in
+                        row.sorted { $0.1.minX < $1.1.minX }.map { $0.0 }.joined(separator: "  ")
+                    }.joined(separator: "\n")
+                    Task { @MainActor [weak self] in
+                        self?.finishLabel(token, String(text.prefix(12000)), text.isEmpty ? "No readable text. Try another photo in good light." : "")
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in self?.finishLabel(token, "", "Text recognition failed. Try again or enter values manually.") }
+                }
+            }
         }
     }
 
@@ -752,6 +874,9 @@ final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputO
     private var preview: AVCaptureVideoPreviewLayer?
     private var completion: ((String?, String?) -> Void)?
     private var configured = false
+    private var cameraDevice: AVCaptureDevice?
+    private let torchButton = UIButton(type: .system)
+    private var torchOn = false
     init(result: @escaping (String?, String?) -> Void) {
         completion = result
         super.init(nibName: nil, bundle: nil)
@@ -765,6 +890,7 @@ final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputO
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) ?? AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return false }
         session.addInput(input)
+        cameraDevice = device
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else { return false }
         session.addOutput(output)
@@ -795,6 +921,13 @@ final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputO
         close.translatesAutoresizingMaskIntoConstraints = false
         close.addTarget(self, action: #selector(cancelScan), for: .touchUpInside)
         view.addSubview(close)
+        torchButton.translatesAutoresizingMaskIntoConstraints = false
+        torchButton.layer.cornerRadius = 15
+        torchButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+        torchButton.accessibilityLabel = "Camera torch"
+        torchButton.addTarget(self, action: #selector(toggleTorch), for: .touchUpInside)
+        updateTorchButton(on: false, enabled: false)
+        view.addSubview(torchButton)
         let instruction = UILabel()
         instruction.text = "Point the camera at the food barcode"
         instruction.textColor = .white
@@ -807,6 +940,11 @@ final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputO
         instruction.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(instruction)
         NSLayoutConstraint.activate([
+            torchButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            torchButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            torchButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 116),
+            torchButton.heightAnchor.constraint(equalToConstant: 44),
+            torchButton.trailingAnchor.constraint(lessThanOrEqualTo: close.leadingAnchor, constant: -12),
             close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             close.widthAnchor.constraint(equalToConstant: 86), close.heightAnchor.constraint(equalToConstant: 44),
@@ -825,15 +963,65 @@ final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputO
         guard configured else { finish(nil, message: "No usable camera was found. Enter the barcode manually."); return }
         guard completion != nil else { return }
         let capture = session
-        sessionQueue.async { if !capture.isRunning { capture.startRunning() } }
+        let device = cameraDevice
+        sessionQueue.async { [weak self] in
+            if !capture.isRunning { capture.startRunning() }
+            let supported = device?.hasTorch == true && device?.isTorchModeSupported(.on) == true && device?.isTorchModeSupported(.off) == true
+            Task { @MainActor [weak self] in
+                guard let self = self, self.completion != nil else { return }
+                self.updateTorchButton(on: false, enabled: supported)
+            }
+        }
     }
     override func viewWillDisappear(_ animated: Bool) {
         stopCamera()
         super.viewWillDisappear(animated)
     }
+    private func updateTorchButton(on: Bool, enabled: Bool) {
+        torchOn = on
+        torchButton.isEnabled = enabled
+        torchButton.setTitle(on ? "Torch on" : "Torch off", for: .normal)
+        torchButton.setTitleColor(on ? .black : .white, for: .normal)
+        torchButton.backgroundColor = on ? .systemYellow : UIColor.black.withAlphaComponent(0.75)
+        torchButton.alpha = enabled ? 1 : 0.6
+        torchButton.accessibilityValue = enabled ? (on ? "On" : "Off") : "Unavailable"
+    }
+    @objc private func toggleTorch() {
+        guard completion != nil, let device = cameraDevice else { return }
+        let requested = !torchOn
+        torchButton.isEnabled = false
+        sessionQueue.async { [weak self] in
+            var failed = false
+            if device.hasTorch && device.isTorchModeSupported(requested ? .on : .off) && (!requested || device.isTorchAvailable) {
+                do {
+                    try device.lockForConfiguration()
+                    device.torchMode = requested ? .on : .off
+                    device.unlockForConfiguration()
+                } catch { failed = true }
+            } else { failed = true }
+            let on = device.torchMode == .on
+            let supported = device.hasTorch && device.isTorchModeSupported(.on) && device.isTorchModeSupported(.off)
+            Task { @MainActor [weak self] in
+                guard let self = self, self.completion != nil else { return }
+                self.updateTorchButton(on: on, enabled: supported)
+                if failed {
+                    self.torchButton.setTitle("Torch unavailable", for: .normal)
+                    self.torchButton.accessibilityValue = "Unavailable; try again"
+                }
+            }
+        }
+    }
     private func stopCamera() {
         let capture = session
-        sessionQueue.async { if capture.isRunning { capture.stopRunning() } }
+        let device = cameraDevice
+        torchButton.isEnabled = false
+        sessionQueue.async {
+            if let device = device, device.hasTorch, device.isTorchModeSupported(.off), (try? device.lockForConfiguration()) != nil {
+                device.torchMode = .off
+                device.unlockForConfiguration()
+            }
+            if capture.isRunning { capture.stopRunning() }
+        }
     }
     @objc private func cancelScan() { finish(nil) }
     @objc nonisolated private func cameraFailed(_ notification: Notification) {
