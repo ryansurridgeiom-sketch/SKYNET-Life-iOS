@@ -112,6 +112,15 @@ final class Workspace: ObservableObject {
         faceIDEnabled = true
         UserDefaults.standard.set(true, forKey: "skynet-ios-faceid-enrolled")
     }
+    // A single automatic attempt per app process. Never retry on Face ID's
+    // inactive/active transition, after cancel, or after an explicit lock.
+    private var startupFaceIDChecked = false
+    func requestStartupFaceID() {
+        guard !startupFaceIDChecked else { return }
+        startupFaceIDChecked = true
+        guard faceIDEnabled, !unlocked, !busy else { return }
+        Task { await unlockWithFaceID() }
+    }
     func unlockWithFaceID() async {
         guard !busy && !unlocked && faceIDEnabled else { return }
         busy = true; status = ""; defer { busy = false }
@@ -529,11 +538,15 @@ extension View {
 
 struct RootView: View {
     @EnvironmentObject var model: Workspace
+    @Environment(\.scenePhase) private var phase
     var body: some View {
         Group {
             if model.unlocked { LiveWorkspaceView() } else { LoginView() }
         }
         .background(Theme.bg.ignoresSafeArea())
+        .onChange(of: phase, initial: true) { _, next in
+            if next == .active { model.requestStartupFaceID() }
+        }
         .alert("Face ID setup unsuccessful", isPresented: $model.faceIDEnrollmentFailed) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -658,7 +671,7 @@ struct LoginView: View {
                         } else {
                             Toggle("Set up Face ID", isOn: $enableFaceID)
                                 .font(.footnote).disabled(model.busy)
-                            Text("Turn this on, then enter your usual login PIN. You will be asked for a Face ID scan.")
+                            Text("Turn this on and sign in with your usual PIN once. Face ID will then start automatically when you launch SKYNET Life.")
                                 .font(.caption).foregroundStyle(Theme.muted)
                         }
                         Text("Enter your PIN").font(.title3.weight(.semibold))
