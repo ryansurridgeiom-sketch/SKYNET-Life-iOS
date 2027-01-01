@@ -2,7 +2,6 @@ import SwiftUI
 import UIKit
 import WebKit
 import Foundation
-import VisionKit
 import AVFoundation
 
 // The authenticated website is the only editor. The native client keeps the
@@ -90,7 +89,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetExternal")
         config.userContentController.add(self,name:"skynetPhotos")
         config.userContentController.add(self,name:"skynetBarcode")
-        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -161,6 +160,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         active = false
         barcodeController?.finish(nil)
         barcodeController=nil
+        barcodeRequest=nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
@@ -208,31 +208,52 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     private var barcodeController: BarcodeScannerController?
+    private var barcodeRequest: String?
+    private func barcodeEvent(_ name: String, _ args: [String]) {
+        guard active, model?.unlocked == true, let webView, trusted(webView.url),
+              let data = try? JSONSerialization.data(withJSONObject: args),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window." + name + "?.(..." + json + ")", completionHandler: nil)
+    }
     private func startBarcode(_ token: String) {
-        guard barcodeController == nil else { return }
-        let result: (String?) -> Void = { [weak self] code in
-            guard let self else { return }
-            self.barcodeController = nil
-            guard self.active, self.model?.unlocked == true,
-                  let data = try? JSONSerialization.data(withJSONObject: [token, code ?? ""]),
-                  let json = String(data:data,encoding:.utf8) else { return }
-            self.webView?.evaluateJavaScript("window.skynetBarcodeResult?.(..." + json + ")", completionHandler:nil)
+        guard barcodeRequest == nil else {
+            barcodeEvent("skynetBarcodeResult", [token, "", "Camera already in use. Cancel the existing scan first."])
+            return
         }
-        guard let presenter, DataScannerViewController.isSupported else { result(nil); return }
-        let launch = { [weak self, weak presenter] in
-            guard let self, let presenter, self.active, self.model?.unlocked == true,
-                  DataScannerViewController.isAvailable else { result(nil); return }
+        barcodeRequest = token
+        barcodeEvent("skynetBarcodeStarted", [token])
+        let result: (String?, String?) -> Void = { [weak self] code, error in
+            guard let self, self.barcodeRequest == token else { return }
+            self.barcodeRequest = nil
+            self.barcodeController = nil
+            self.barcodeEvent("skynetBarcodeResult", [token, code ?? "", error ?? ""])
+        }
+        let launch = { [weak self] in
+            guard let self, self.active, self.model?.unlocked == true, self.barcodeRequest == token else {
+                result(nil, "Workspace locked or unavailable."); return
+            }
+            var host = self.webView?.window?.rootViewController
+            while let next = host?.presentedViewController { host = next }
+            guard let host, host.viewIfLoaded?.window != nil, !host.isBeingDismissed, !host.isBeingPresented else {
+                result(nil, "Camera could not open. Close other dialogs and try again."); return
+            }
             let controller = BarcodeScannerController(result: result)
             self.barcodeController = controller
-            presenter.present(controller,animated:true)
+            host.present(controller, animated: true)
         }
-        switch AVCaptureDevice.authorizationStatus(for:.video) {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: launch()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for:.video) { allowed in
-                Task { @MainActor in if allowed { launch() } else { result(nil) } }
+            AVCaptureDevice.requestAccess(for: .video) { allowed in
+                Task { @MainActor in
+                    if allowed {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { launch() }
+                    } else { result(nil, "Camera access denied. Enable Camera in iPhone Settings > Apps > SKYNET Life.") }
+                }
             }
-        default: result(nil)
+        case .denied: result(nil, "Camera access denied. Enable Camera in iPhone Settings > Apps > SKYNET Life.")
+        case .restricted: result(nil, "Camera access is restricted by iPhone settings.")
+        @unknown default: result(nil, "Camera unavailable. Try manual barcode lookup.")
         }
     }
 
@@ -723,56 +744,121 @@ struct PhoneShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController:UIActivityViewController,context:Context){}
 }
 
-// On-device VisionKit scanning; only the recognised digits are returned to the trusted web page.
+// AVFoundation reads retail barcodes directly on device. No camera frames are uploaded.
 @MainActor
-final class BarcodeScannerController: UIViewController, DataScannerViewControllerDelegate {
-    private let scanner = DataScannerViewController(recognizedDataTypes:[.barcode(symbologies:[.ean8,.ean13,.upce,.itf14,.code128])],qualityLevel:.balanced,recognizesMultipleItems:false,isHighFrameRateTrackingEnabled:false,isPinchToZoomEnabled:true,isGuidanceEnabled:true,isHighlightingEnabled:true)
-    private var completion: ((String?) -> Void)?
-    init(result:@escaping (String?) -> Void) {
-        completion=result
-        super.init(nibName:nil,bundle:nil)
-        modalPresentationStyle = .fullScreen
+final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "life.skynet.barcode")
+    private var preview: AVCaptureVideoPreviewLayer?
+    private var completion: ((String?, String?) -> Void)?
+    private var configured = false
+    init(result: @escaping (String?, String?) -> Void) {
+        completion = result
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .overFullScreen
     }
-    required init?(coder:NSCoder) { fatalError("init(coder:) has not been implemented") }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func configureCamera() -> Bool {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) ?? AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return false }
+        session.addInput(input)
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else { return false }
+        session.addOutput(output)
+        let wanted: [AVMetadataObject.ObjectType] = [.ean8, .ean13, .upce, .itf14, .code128]
+        let supported = wanted.filter { output.availableMetadataObjectTypes.contains($0) }
+        guard !supported.isEmpty else { return false }
+        output.setMetadataObjectsDelegate(self, queue: .main)
+        output.metadataObjectTypes = supported
+        return true
+    }
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        addChild(scanner)
-        scanner.view.translatesAutoresizingMaskIntoConstraints=false
-        view.addSubview(scanner.view)
-        NSLayoutConstraint.activate([scanner.view.leadingAnchor.constraint(equalTo:view.leadingAnchor),scanner.view.trailingAnchor.constraint(equalTo:view.trailingAnchor),scanner.view.topAnchor.constraint(equalTo:view.topAnchor),scanner.view.bottomAnchor.constraint(equalTo:view.bottomAnchor)])
-        scanner.didMove(toParent:self)
-        scanner.delegate=self
-        let close=UIButton(type:.system)
-        close.setTitle("Cancel",for:.normal)
-        close.setTitleColor(.white,for:.normal)
-        close.backgroundColor=UIColor.black.withAlphaComponent(0.8)
-        close.layer.cornerRadius=12
-        close.translatesAutoresizingMaskIntoConstraints=false
-        close.addTarget(self,action:#selector(cancelScan),for:.touchUpInside)
+        configured = configureCamera()
+        if configured {
+            let layer = AVCaptureVideoPreviewLayer(session: session)
+            layer.videoGravity = .resizeAspectFill
+            view.layer.insertSublayer(layer, at: 0)
+            preview = layer
+            NotificationCenter.default.addObserver(self, selector: #selector(cameraFailed(_:)), name: .AVCaptureSessionRuntimeError, object: session)
+            NotificationCenter.default.addObserver(self, selector: #selector(cameraInterrupted(_:)), name: .AVCaptureSessionWasInterrupted, object: session)
+        }
+        let close = UIButton(type: .system)
+        close.setTitle("Cancel", for: .normal)
+        close.setTitleColor(.white, for: .normal)
+        close.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        close.layer.cornerRadius = 15
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.addTarget(self, action: #selector(cancelScan), for: .touchUpInside)
         view.addSubview(close)
-        NSLayoutConstraint.activate([close.topAnchor.constraint(equalTo:view.safeAreaLayoutGuide.topAnchor,constant:8),close.trailingAnchor.constraint(equalTo:view.trailingAnchor,constant:-16),close.widthAnchor.constraint(equalToConstant:90),close.heightAnchor.constraint(equalToConstant:44)])
+        let instruction = UILabel()
+        instruction.text = "Point the camera at the food barcode"
+        instruction.textColor = .white
+        instruction.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        instruction.font = .preferredFont(forTextStyle: .headline)
+        instruction.textAlignment = .center
+        instruction.numberOfLines = 0
+        instruction.layer.cornerRadius = 12
+        instruction.clipsToBounds = true
+        instruction.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(instruction)
+        NSLayoutConstraint.activate([
+            close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            close.widthAnchor.constraint(equalToConstant: 86), close.heightAnchor.constraint(equalToConstant: 44),
+            instruction.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            instruction.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            instruction.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
+            instruction.heightAnchor.constraint(greaterThanOrEqualToConstant: 58)
+        ])
     }
-    override func viewDidAppear(_ animated:Bool) {
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        preview?.frame = view.bounds
+    }
+    override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        do { try scanner.startScanning() } catch { finish(nil) }
+        guard configured else { finish(nil, message: "No usable camera was found. Enter the barcode manually."); return }
+        guard completion != nil else { return }
+        let capture = session
+        sessionQueue.async { if !capture.isRunning { capture.startRunning() } }
     }
-    override func viewWillDisappear(_ animated:Bool) {
-        scanner.stopScanning()
+    override func viewWillDisappear(_ animated: Bool) {
+        stopCamera()
         super.viewWillDisappear(animated)
     }
+    private func stopCamera() {
+        let capture = session
+        sessionQueue.async { if capture.isRunning { capture.stopRunning() } }
+    }
     @objc private func cancelScan() { finish(nil) }
-    func dataScanner(_ dataScanner:DataScannerViewController,didAdd addedItems:[RecognizedItem],allItems:[RecognizedItem]) {
-        for item in addedItems {
-            if case .barcode(let barcode) = item, let code=barcode.payloadStringValue,
-               code.range(of:"^[0-9]{8,14}$",options:.regularExpression) != nil { finish(code); return }
+    @objc nonisolated private func cameraFailed(_ notification: Notification) {
+        Task { @MainActor [weak self] in self?.finish(nil, message: "Camera failed to start. Try again or enter the barcode manually.") }
+    }
+    @objc nonisolated private func cameraInterrupted(_ notification: Notification) {
+        Task { @MainActor [weak self] in self?.finish(nil, message: "Camera interrupted. Try again when the camera is available.") }
+    }
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        guard completion != nil else { return }
+        for object in metadataObjects {
+            guard let code = (object as? AVMetadataMachineReadableCodeObject)?.stringValue,
+                  code.range(of: "^[0-9]{8,14}$", options: .regularExpression) != nil else { continue }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            finish(code)
+            return
         }
     }
-    func dataScanner(_ dataScanner:DataScannerViewController,becameUnavailableWithError error:DataScannerViewController.ScanningUnavailable) { finish(nil) }
-    func finish(_ code:String?) {
+    func finish(_ code: String?, message: String? = nil) {
         guard let completion else { return }
-        self.completion=nil
-        scanner.stopScanning()
-        dismiss(animated:true) { completion(code) }
+        self.completion = nil
+        NotificationCenter.default.removeObserver(self)
+        stopCamera()
+        if presentingViewController != nil {
+            dismiss(animated: true) { completion(code, message) }
+        } else { completion(code, message) }
     }
 }
