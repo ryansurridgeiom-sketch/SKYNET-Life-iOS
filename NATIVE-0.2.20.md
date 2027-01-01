@@ -1,0 +1,3 @@
+# SKYNET Life iOS 0.2.20 · build 22
+Installation hotfix for V0.2.19. The iOS installer rejected the embedded SKYNETShare extension with MissingBundleNameString. The share extension uses an explicit Info.plist; it now includes a literal non-empty CFBundleName (SKYNETShare), CFBundleInfoDictionaryVersion (6.0) and CFBundleDevelopmentRegion (en). The main app and extension have matching bumped build/release versions. No change to Swift source, server, storage, permissions, or functionality. Server V2.0.62 remains required. 
+Static property-list/ZIP checks passed; rebuild in Codemagic and install the new IPA through the existing sideload workflow. Actual signing/installation must be verified on the device.
