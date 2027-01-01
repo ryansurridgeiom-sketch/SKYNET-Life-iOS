@@ -5,6 +5,7 @@ import Foundation
 import AVFoundation
 import Vision
 import ImageIO
+import Photos
 
 // The authenticated website is the only editor. The native client keeps the
 // existing PIN screen, secure HTTPS session, privacy cover and iOS file sharing.
@@ -13,6 +14,7 @@ struct LiveWorkspaceView: View {
     @EnvironmentObject private var model: Workspace
     @Environment(\.scenePhase) private var phase
     @StateObject private var browser = PhoneBrowser()
+    @StateObject private var photoObserver = CameraRollObserver()
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
@@ -40,25 +42,28 @@ struct LiveWorkspaceView: View {
         .background(Theme.bg.ignoresSafeArea())
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .task { browser.start(model) }
-        .task(id: phase == .active) {
-            guard phase == .active else{return}
+        .task(id: phase == .active && !model.backgroundLocked) {
+            guard phase == .active,!model.backgroundLocked else{return}
             while !Task.isCancelled {
                 await tools.refresh(model)
+                if !model.backgroundLocked {await tools.syncContacts(model)}
                 browser.openNativeResult()
                 try? await Task.sleep(for:.seconds(30))
             }
         }
         .onChange(of:tools.pendingRecord) {_,_ in browser.openNativeResult()}
         .sheet(isPresented:$tools.settings) { NativeToolsView(tools:tools).environmentObject(model) }
-        .task(id: "\(model.photoBackupEnabled)-\(phase == .active)-\(model.photoBackupGeneration)") {
-            if model.photoWorkRequested && phase == .active { await model.autoBackupPhotos() }
+        .onChange(of:photoObserver.generation) {_,_ in if model.photoBackupEnabled && phase == .active && !model.backgroundLocked {model.retryPhotoBackup()}}
+        .task(id: "\(model.photoBackupEnabled)-\(phase == .active && !model.backgroundLocked)-\(model.photoBackupGeneration)") {
+            if model.photoWorkRequested && phase == .active && !model.backgroundLocked { await model.autoBackupPhotos() }
         }
         .onChange(of: model.photoBackupStatus) { _, status in
             if model.photoSyncVisible { browser.updatePhotoSyncStatus(status) }
         }
         .onChange(of: phase) { _, next in
-            if next != .active { browser.lockVault() }
-            else { browser.returnToForeground() }
+            if next != .active { browser.lockVault(); browser.flushForBackground() }
+            if next == .background {browser.shared=nil}
+            if next == .active { browser.returnToForeground() }
         }
         .sheet(item: $browser.shared, onDismiss: { browser.cleanupFiles() }) { item in
             PhoneShareSheet(url: item.url)
@@ -104,7 +109,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetBarcode")
         config.userContentController.add(self,name:"skynetNutritionLabel")
         config.userContentController.add(self,name:"skynetNativeTools")
-        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;window.skynetNativeToolsVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        config.userContentController.add(self,name:"skynetFinance")
+        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;window.skynetNativeToolsVersion=1;window.skynetNativeRevision=2;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -165,6 +171,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView.load(URLRequest(url: origin, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
     }
 
+    func flushForBackground() { webView?.evaluateJavaScript("window.skynetNativeFlush?.()",completionHandler:nil) }
+
     func lockVault() {
         lockOnReturn = true
         webView?.evaluateJavaScript("window.skynetPhoneLockVault?.()", completionHandler: nil)
@@ -197,6 +205,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetBarcode")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNutritionLabel")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNativeTools")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetFinance")
         webView = nil
         downloads.removeAll()
         cleanupFiles()
@@ -210,8 +219,24 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard active, message.frameInfo.isMainFrame,
-              trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
-        if message.name=="skynetNativeTools",value=="settings",model?.unlocked==true { model?.native.settings=true }
+              trusted(message.frameInfo.request.url), model?.backgroundLocked != true, let value=message.body as? String else { return }
+        if message.name=="skynetNativeTools",["settings","notifications","sync"].contains(value),model?.unlocked==true { model?.native.settingsSection=value;model?.native.settings=true }
+        else if message.name=="skynetFinance",let model,model.unlocked {
+            if value=="forget" {model.forgetFinanceFaceID();financeNotice("Finance Face ID removed. Your PIN is unchanged.")}
+            else if value=="unlock" || value.hasPrefix("enroll:") {
+                Task {
+                    do {
+                        let enrollment=value.hasPrefix("enroll:")
+                        let pin=try await model.financeFaceID(pin:enrollment ? String(value.dropFirst(7)) : nil)
+                        guard active,model.unlocked,!model.backgroundLocked else{return}
+                        if enrollment {financeNotice("Finance Face ID enabled. Keep your original PIN safe.")}
+                        else if let pin,let webView,trusted(webView.url),let data=try? JSONEncoder().encode(pin),let literal=String(data:data,encoding:.utf8) {
+                            webView.evaluateJavaScript("window.skynetFinanceNativeUnlock?.("+literal+")",completionHandler:nil)
+                        }
+                    } catch {financeNotice(error.localizedDescription)}
+                }
+            }
+        }
         else if message.name=="skynetBarcode",value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil,model?.unlocked == true {
             startBarcode(value)
         } else if message.name=="skynetNutritionLabel", value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil, model?.unlocked == true {
@@ -239,6 +264,11 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         }
     }
 
+    private func financeNotice(_ message:String) {
+        guard active,let presenter,model?.backgroundLocked==false else{return}
+        let alert=UIAlertController(title:"Finance Face ID",message:message,preferredStyle:.alert)
+        alert.addAction(UIAlertAction(title:"OK",style:.default));presenter.present(alert,animated:true)
+    }
     private var barcodeController: BarcodeScannerController?
     private var barcodeRequest: String?
     private func barcodeEvent(_ name: String, _ args: [String]) {
@@ -1073,4 +1103,11 @@ final class BarcodeScannerController: UIViewController, AVCaptureMetadataOutputO
             dismiss(animated: true) { completion(code, message) }
         } else { completion(code, message) }
     }
+}
+
+final class CameraRollObserver: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
+    @Published private(set) var generation=0
+    override init(){super.init();PHPhotoLibrary.shared().register(self)}
+    deinit{PHPhotoLibrary.shared().unregisterChangeObserver(self)}
+    func photoLibraryDidChange(_ changeInstance:PHChange){DispatchQueue.main.async{[weak self] in self?.generation += 1}}
 }

@@ -4,6 +4,7 @@ import UIKit
 import LocalAuthentication
 import Security
 import Photos
+import Contacts
 import ImageIO
 import CryptoKit
 import CoreSpotlight
@@ -44,7 +45,7 @@ enum Theme {
 
 // Cookies exist only in memory for this app session. Default system TLS validation.
 // Only an explicitly enrolled workspace PIN may be stored in the device-only, Face ID protected Keychain.
-// Vault and finance PINs, session cookies and API data are never persisted here.
+// Finance PIN is stored only after explicit opt-in in its own Face ID Keychain item. Session cookies are never persisted.
 @MainActor
 final class Workspace: ObservableObject {
     let native = NativeIntegrations()
@@ -77,6 +78,35 @@ final class Workspace: ObservableObject {
          kSecAttrService as String: "net.skynetlife.ios.workspace-faceid",
          kSecAttrAccount as String: server]
     }
+    private var financeQuery: [String:Any] {
+        [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"net.skynetlife.ios.finance-faceid",kSecAttrAccount as String:address]
+    }
+    func forgetFinanceFaceID() { SecItemDelete(financeQuery as CFDictionary) }
+    func financeFaceID(pin: String? = nil) async throws -> String? {
+        guard unlocked,!backgroundLocked else {throw APIError.invalidChange("Unlock SKYNET first.")}
+        let context=LAContext();context.localizedFallbackTitle=""
+        defer{context.invalidate()}
+        try checkFaceID(context)
+        guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,localizedReason:pin == nil ? "Unlock Finances" : "Enable Face ID for Finances"),unlocked,!backgroundLocked else{return nil}
+        var query=financeQuery
+        if let pin {
+            guard pin.range(of:"^[0-9]{12,64}$",options:.regularExpression) != nil,
+                  let acl=SecAccessControlCreateWithFlags(nil,kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,.biometryCurrentSet,nil) else {throw APIError.invalidData}
+            let result=SecItemDelete(query as CFDictionary)
+            guard result==errSecSuccess || result==errSecItemNotFound else{throw APIError.invalidData}
+            query[kSecAttrAccessControl as String]=acl
+            query[kSecValueData as String]=Data(pin.utf8)
+            query[kSecAttrSynchronizable as String]=false
+            guard SecItemAdd(query as CFDictionary,nil)==errSecSuccess else{throw APIError.invalidChange("Unable to save finance Face ID.")}
+            return nil
+        }
+        query[kSecReturnData as String]=true
+        query[kSecMatchLimit as String]=kSecMatchLimitOne
+        query[kSecUseAuthenticationContext as String]=context
+        var result:CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary,&result)==errSecSuccess,let data=result as? Data,let value=String(data:data,encoding:.utf8) else{throw APIError.invalidChange("Enter your finance PIN and enable Face ID first.")}
+        return value
+    }
     func forgetFaceID() {
         guard !busy else { return }
         guard native.load(server:address)?.queue.isEmpty != false else { status="Sync or remove queued offline changes before disabling Face ID.";return }
@@ -84,6 +114,7 @@ final class Workspace: ObservableObject {
         guard result == errSecSuccess || result == errSecItemNotFound else {
             status = "Unable to remove Face ID. Try again."; return
         }
+        forgetFinanceFaceID()
         native.clearDevice()
         faceIDEnabled = false
         UserDefaults.standard.removeObject(forKey: "skynet-ios-faceid-enrolled")
@@ -118,8 +149,36 @@ final class Workspace: ObservableObject {
     }
     // A single automatic attempt per app process. Never retry on Face ID's
     // inactive/active transition, after cancel, or after an explicit lock.
+    @Published var backgroundLocked = false
+    private var resumeInProgress = false
+    func lockForBackground() {
+        if unlocked { backgroundLocked = true; native.settings=false }
+        else if native.offline { native.clearMemory() }
+        startupFaceIDChecked=false
+    }
+    func resumeWorkspace() async {
+        guard backgroundLocked,unlocked,!resumeInProgress,faceIDEnabled else{return}
+        resumeInProgress=true;defer{resumeInProgress=false}
+        let context=LAContext();context.localizedFallbackTitle=""
+        defer{context.invalidate()}
+        do {
+            try checkFaceID(context)
+            if try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,localizedReason:"Unlock SKYNET Life") {
+                guard UIApplication.shared.applicationState != .background else{return}
+                var query=biometricQuery(address)
+                query[kSecReturnData as String]=true
+                query[kSecUseAuthenticationContext as String]=context
+                var result:CFTypeRef?
+                guard SecItemCopyMatching(query as CFDictionary,&result)==errSecSuccess else {
+                    status="Face ID enrollment changed. Return to PIN sign-in.";return
+                }
+                backgroundLocked=false
+            }
+        } catch {status=error.localizedDescription}
+    }
     private var startupFaceIDChecked = false
     func requestStartupFaceID() {
+        if backgroundLocked { Task { await resumeWorkspace() }; return }
         guard !startupFaceIDChecked else { return }
         startupFaceIDChecked = true
         guard faceIDEnabled, !unlocked, !busy else { return }
@@ -144,7 +203,11 @@ final class Workspace: ObservableObject {
                   let data = result as? Data, let pin = String(data: data, encoding: .utf8) else {
                 throw APIError.invalidChange("Face ID credential unavailable. Disable Face ID and sign in with your PIN to set it up again.")
             }
-            try await authenticate(pin: pin)
+            do {try await authenticate(pin: pin)}
+            catch let err as URLError where [.notConnectedToInternet,.networkConnectionLost,.timedOut,.cannotConnectToHost,.cannotFindHost,.dnsLookupFailed].contains(err.code) {
+                clear();native.offlineUnlock(server:address);status=native.message
+                if !native.offline {throw err}
+            }
         } catch {
             clear()
             status = error.localizedDescription
@@ -167,6 +230,8 @@ final class Workspace: ObservableObject {
             status=native.message
         } catch {status=error.localizedDescription}
     }
+    @Published private(set) var missingBackedPhotos:Int = 0
+    @Published private(set) var photoAccessLimited=false
     @Published private(set) var photoBackupEnabled = false
     @Published private(set) var photoBackupStatus = "Not enabled."
     @Published private(set) var photoBackupGeneration = 0
@@ -219,7 +284,7 @@ final class Workspace: ObservableObject {
         while photoBackupRunning && !Task.isCancelled { try? await Task.sleep(nanoseconds: 300_000_000) }
         let force=photoSyncRequested
         let includeCloud=force && photoSyncIncludeCloud
-        guard !Task.isCancelled,unlocked,(photoBackupEnabled || force),!photoBackupRunning,
+        guard !Task.isCancelled,unlocked,!backgroundLocked,(photoBackupEnabled || force),!photoBackupRunning,
               let base=endpoint,let cookie=appCookie,UIApplication.shared.applicationState == .active else { return }
         photoSyncRequested=false
         photoSyncIncludeCloud=false
@@ -233,7 +298,7 @@ final class Workspace: ObservableObject {
             }
         }
         func canContinue() -> Bool {
-            !Task.isCancelled && unlocked && (photoBackupEnabled || force) && endpoint==base && generation==photoBackupGeneration && UIApplication.shared.applicationState == .active
+            !Task.isCancelled && unlocked && !backgroundLocked && (photoBackupEnabled || force) && endpoint==base && generation==photoBackupGeneration && UIApplication.shared.applicationState == .active
         }
         let config=URLSessionConfiguration.ephemeral
         config.allowsCellularAccess=false
@@ -283,6 +348,13 @@ final class Workspace: ObservableObject {
         let assets=PHAsset.fetchAssets(with:options)
         let historyKey="skynet-photo-backup-history-v2:"+base.absoluteString
         var completed=Set(UserDefaults.standard.stringArray(forKey:historyKey) ?? [])
+        photoAccessLimited=permission != .authorized
+        if permission == .authorized {
+            var current=Set<String>()
+            assets.enumerateObjects { asset,_,_ in _ = current.insert(asset.localIdentifier) }
+            let acknowledged=Set(completed.compactMap{$0.split(separator:"|",maxSplits:1).first.map(String.init)})
+            missingBackedPhotos=acknowledged.subtracting(current).count
+        } else {missingBackedPhotos=0}
         var uploaded=0,matched=0,skipped=0,unavailable=0,rejected=0,already=0,uploadErrors=0,consecutiveErrors=0
         var lastIssue=""
         var unavailableNames:[String]=[]
@@ -420,6 +492,7 @@ final class Workspace: ObservableObject {
             photoBackupStatus="Scan finished: "+counts()
             if !lastIssue.isEmpty { photoBackupStatus+=" Last issue: "+lastIssue }
             if !unavailableNames.isEmpty { photoBackupStatus+=" Unavailable: "+unavailableNames.joined(separator:", ")+(unavailable>unavailableNames.count ? " and more." : ".") }
+            if missingBackedPhotos>0 {photoBackupStatus+=" \(missingBackedPhotos) previously backed-up camera-roll assets no longer present; server copies retained."}
             if permission == .limited { photoBackupStatus+=" Limited Photos access: not the entire camera roll." }
             if unavailable>0 || rejected>0 || skipped>0 || uploadErrors>0 {
                 photoBackupStatus+=" Not all files are backed up."
@@ -541,7 +614,7 @@ final class Workspace: ObservableObject {
     }
     private func clear() {
         native.clearMemory()
-        unlocked=false
+        unlocked=false; backgroundLocked=false
         photoSyncRequested=false;photoSyncIncludeCloud=false;photoSyncVisible=false
         session?.invalidateAndCancel()
         session=nil;endpoint=nil;appCookie=nil
@@ -572,7 +645,25 @@ struct RootView: View {
         }
         .background(Theme.bg.ignoresSafeArea())
         .onChange(of: phase, initial: true) { _, next in
+            if next == .background {model.lockForBackground()}
             if next == .active { model.requestStartupFaceID() }
+        }
+        .overlay {
+            if model.backgroundLocked || (phase != .active && model.unlocked) {
+                ZStack {
+                    Theme.bg.ignoresSafeArea()
+                    if phase == .active {
+                        VStack(spacing:20) {
+                            Image(systemName:"lock.shield").font(.system(size:46))
+                            Text("SKYNET Life locked").font(.title2.bold())
+                            if model.faceIDEnabled {Button("Unlock with Face ID"){Task{await model.resumeWorkspace()}}.buttonStyle(.borderedProminent)}
+                            Button("Return to PIN sign-in"){Task{await model.lock()}}.buttonStyle(.bordered)
+                            if !model.status.isEmpty {Text(model.status).font(.caption).foregroundStyle(.orange)}
+                            Text("Returning to sign-in discards any changes that have not been saved.").font(.caption).foregroundStyle(Theme.muted)
+                        }.padding(24)
+                    }
+                }.accessibilityAddTraits(.isModal)
+            }
         }
         .onContinueUserActivity(CSSearchableItemActionType) { tools.handleSpotlight($0) }
         .alert("Face ID setup unsuccessful", isPresented: $model.faceIDEnrollmentFailed) {
