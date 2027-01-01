@@ -6,6 +6,7 @@ import Security
 import Photos
 import ImageIO
 import CryptoKit
+import CoreSpotlight
 
 // Native PIN login and authenticated live website presentation; standard TLS validation.
 @main
@@ -15,7 +16,7 @@ struct SKYNETLifeApp: App {
     @AppStorage("skynet-ios-light") private var lightMode = false
     var body: some Scene {
         WindowGroup {
-            RootView()
+            RootView(tools:model.native)
                 .environmentObject(model)
                 .preferredColorScheme(lightMode ? .light : .dark)
                 .tint(Theme.blue)
@@ -46,6 +47,7 @@ enum Theme {
 // Vault and finance PINs, session cookies and API data are never persisted here.
 @MainActor
 final class Workspace: ObservableObject {
+    let native = NativeIntegrations()
     @Published private(set) var unlocked = false
     @Published private(set) var busy = false
     @Published private(set) var status = ""
@@ -77,10 +79,12 @@ final class Workspace: ObservableObject {
     }
     func forgetFaceID() {
         guard !busy else { return }
+        guard native.load(server:address)?.queue.isEmpty != false else { status="Sync or remove queued offline changes before disabling Face ID.";return }
         let result = SecItemDelete(biometricQuery(address) as CFDictionary)
         guard result == errSecSuccess || result == errSecItemNotFound else {
             status = "Unable to remove Face ID. Try again."; return
         }
+        native.clearDevice()
         faceIDEnabled = false
         UserDefaults.standard.removeObject(forKey: "skynet-ios-faceid-enrolled")
         status = ""
@@ -145,6 +149,23 @@ final class Workspace: ObservableObject {
             clear()
             status = error.localizedDescription
         }
+    }
+    func unlockOffline() async {
+        guard faceIDEnabled,!busy,!unlocked,native.offlineEnabled else{return}
+        busy=true;defer{busy=false}
+        let context=LAContext();context.localizedFallbackTitle=""
+        defer{context.invalidate()}
+        do {
+            try checkFaceID(context)
+            guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,localizedReason:"Unlock the offline SKYNET copy") else{return}
+            var query=biometricQuery(address)
+            query[kSecReturnData as String]=true
+            query[kSecUseAuthenticationContext as String]=context
+            var result:CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary,&result)==errSecSuccess else{throw APIError.invalidChange("Face ID enrollment unavailable. Sign in online.")}
+            native.offlineUnlock(server:address)
+            status=native.message
+        } catch {status=error.localizedDescription}
     }
     @Published private(set) var photoBackupEnabled = false
     @Published private(set) var photoBackupStatus = "Not enabled."
@@ -425,6 +446,7 @@ final class Workspace: ObservableObject {
         guard !unlocked && !busy else { throw APIError.invalidChange("Lock the workspace before changing its server.") }
         let newAddress = try validatedAddress(value).absoluteString
         if newAddress != address {
+            guard native.load(server:address)?.queue.isEmpty != false else { throw APIError.invalidChange("Sync or remove queued offline changes before changing server.") }
             forgetFaceID()
             guard !faceIDEnabled else { throw APIError.invalidChange("Remove Face ID before changing your server.") }
         }
@@ -440,7 +462,8 @@ final class Workspace: ObservableObject {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }
-    private func request(_ path: String, payload: [String:Any]? = nil) async throws {
+    @discardableResult
+    func request(_ path: String, payload: [String:Any]? = nil) async throws -> [String:Any] {
         guard let base=endpoint, let session,
               let url=URL(string:path,relativeTo:base)?.absoluteURL else{throw APIError.invalidAddress}
         var request=URLRequest(url:url)
@@ -475,12 +498,14 @@ final class Workspace: ObservableObject {
             }
             guard appCookie != nil else{throw APIError.invalidData}
         }
+        return result
     }
     private func authenticate(pin: String, openWorkspace: Bool = true) async throws {
         try configure()
         try await request("/login", payload: ["pin":pin])
         try await request("/api/session")
         loadPhotoBackupPreference()
+        await native.syncQueue(self)
         if openWorkspace { unlocked = true }
     }
     func login(pin:String, enableFaceID: Bool = false) async {
@@ -515,6 +540,7 @@ final class Workspace: ObservableObject {
         clear();status=""
     }
     private func clear() {
+        native.clearMemory()
         unlocked=false
         photoSyncRequested=false;photoSyncIncludeCloud=false;photoSyncVisible=false
         session?.invalidateAndCancel()
@@ -537,16 +563,18 @@ extension View {
 }
 
 struct RootView: View {
+    @ObservedObject var tools:NativeIntegrations
     @EnvironmentObject var model: Workspace
     @Environment(\.scenePhase) private var phase
     var body: some View {
         Group {
-            if model.unlocked { LiveWorkspaceView() } else { LoginView() }
+            if model.unlocked { LiveWorkspaceView(tools:tools) } else if tools.offline { OfflineWorkspaceView(tools:tools) } else { LoginView() }
         }
         .background(Theme.bg.ignoresSafeArea())
         .onChange(of: phase, initial: true) { _, next in
             if next == .active { model.requestStartupFaceID() }
         }
+        .onContinueUserActivity(CSSearchableItemActionType) { tools.handleSpotlight($0) }
         .alert("Face ID setup unsuccessful", isPresented: $model.faceIDEnrollmentFailed) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -666,6 +694,7 @@ struct LoginView: View {
                             } label: {
                                 Label("Unlock with Face ID", systemImage: "faceid").frame(maxWidth: .infinity, minHeight: 44)
                             }.buttonStyle(.bordered).disabled(model.busy)
+                            if model.native.offlineEnabled { Button("Open offline copy") { Task { await model.unlockOffline() } }.disabled(model.busy) }
                             Button("Disable Face ID") { model.forgetFaceID(); enableFaceID = false }
                                 .font(.footnote).disabled(model.busy)
                         } else {

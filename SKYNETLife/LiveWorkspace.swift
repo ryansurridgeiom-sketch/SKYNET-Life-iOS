@@ -9,6 +9,7 @@ import ImageIO
 // The authenticated website is the only editor. The native client keeps the
 // existing PIN screen, secure HTTPS session, privacy cover and iOS file sharing.
 struct LiveWorkspaceView: View {
+    @ObservedObject var tools:NativeIntegrations
     @EnvironmentObject private var model: Workspace
     @Environment(\.scenePhase) private var phase
     @StateObject private var browser = PhoneBrowser()
@@ -39,6 +40,16 @@ struct LiveWorkspaceView: View {
         .background(Theme.bg.ignoresSafeArea())
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .task { browser.start(model) }
+        .task(id: phase == .active) {
+            guard phase == .active else{return}
+            while !Task.isCancelled {
+                await tools.refresh(model)
+                browser.openNativeResult()
+                try? await Task.sleep(for:.seconds(30))
+            }
+        }
+        .onChange(of:tools.pendingRecord) {_,_ in browser.openNativeResult()}
+        .sheet(isPresented:$tools.settings) { NativeToolsView(tools:tools).environmentObject(model) }
         .task(id: "\(model.photoBackupEnabled)-\(phase == .active)-\(model.photoBackupGeneration)") {
             if model.photoWorkRequested && phase == .active { await model.autoBackupPhotos() }
         }
@@ -92,7 +103,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetPhotos")
         config.userContentController.add(self,name:"skynetBarcode")
         config.userContentController.add(self,name:"skynetNutritionLabel")
-        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        config.userContentController.add(self,name:"skynetNativeTools")
+        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;window.skynetNativeToolsVersion=1;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -138,6 +150,15 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView?.evaluateJavaScript("document.getElementById('sky-life-clean-vault')?.classList.toggle('native-keyboard-open', " + value + ")", completionHandler: nil)
     }
 
+    func openNativeResult() {
+        guard active, let model, model.unlocked, let webView, trusted(webView.url),
+              let key=model.native.pendingRecord,
+              let data=try? JSONEncoder().encode(key),let literal=String(data:data,encoding:.utf8) else{return}
+        webView.evaluateJavaScript("window.skynetNativeOpen?.("+literal+") === true") { [weak model] result,error in
+            guard error==nil,(result as? Bool)==true,model?.native.pendingRecord==key else{return}
+            model?.native.pendingRecord=nil
+        }
+    }
     func retry() {
         error = nil
         guard let webView, let origin else { return }
@@ -175,6 +196,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetPhotos")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetBarcode")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNutritionLabel")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNativeTools")
         webView = nil
         downloads.removeAll()
         cleanupFiles()
@@ -189,7 +211,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard active, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), let value=message.body as? String else { return }
-        if message.name=="skynetBarcode",value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil,model?.unlocked == true {
+        if message.name=="skynetNativeTools",value=="settings",model?.unlocked==true { model?.native.settings=true }
+        else if message.name=="skynetBarcode",value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil,model?.unlocked == true {
             startBarcode(value)
         } else if message.name=="skynetNutritionLabel", value.range(of:"^[0-9]{1,12}$",options:.regularExpression) != nil, model?.unlocked == true {
             startNutritionLabel(value)
@@ -456,6 +479,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard active, trusted(webView.url) else { return }
         error = nil
+        openNativeResult()
         webView.evaluateJavaScript("Boolean(document.getElementById('sky-life-clean-vault'))") { [weak self] result, err in
             guard let self, self.active, err == nil, (result as? Bool) == false else { return }
             self.model?.webEnded()
