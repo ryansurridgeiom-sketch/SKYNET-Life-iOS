@@ -61,7 +61,7 @@ struct LiveWorkspaceView: View {
             if model.photoSyncVisible { browser.updatePhotoSyncStatus(status) }
         }
         .onChange(of: phase) { _, next in
-            if next != .active { browser.lockVault(); browser.flushForBackground() }
+            if next == .background { browser.lockVault(); browser.flushForBackground() }
             if next == .background {browser.shared=nil}
             if next == .active { browser.returnToForeground() }
         }
@@ -110,7 +110,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.userContentController.add(self,name:"skynetNutritionLabel")
         config.userContentController.add(self,name:"skynetNativeTools")
         config.userContentController.add(self,name:"skynetFinance")
-        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;window.skynetNativeToolsVersion=1;window.skynetNativeRevision=2;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        config.userContentController.add(self,name:"skynetVault")
+        config.userContentController.addUserScript(WKUserScript(source:"window.skynetPhotoSyncVersion=1;window.skynetBarcodeVersion=2;window.skynetNutritionLabelVersion=1;window.skynetNativeToolsVersion=1;window.skynetNativeRevision=3;",injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let initialTheme=UserDefaults.standard.bool(forKey:"skynet-ios-light") ? "light":"dark"
         let seed="window.skyTheme?.set('"+initialTheme+"')"
         config.userContentController.addUserScript(WKUserScript(source:seed,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
@@ -179,10 +180,9 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func returnToForeground() {
-        if lockOnReturn {
-            lockOnReturn = false
-            webView?.evaluateJavaScript("window.skynetPhoneLockVault?.()", completionHandler: nil)
-        }
+        guard lockOnReturn else { return }
+        lockOnReturn = false
+        webView?.evaluateJavaScript("window.skynetPhoneLockVault?.()", completionHandler: nil)
         webView?.evaluateJavaScript("document.dispatchEvent(new Event('visibilitychange'))", completionHandler: nil)
     }
 
@@ -206,6 +206,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNutritionLabel")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetNativeTools")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetFinance")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName:"skynetVault")
         webView = nil
         downloads.removeAll()
         cleanupFiles()
@@ -221,6 +222,30 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         guard active, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), model?.backgroundLocked != true, let value=message.body as? String else { return }
         if message.name=="skynetNativeTools",["settings","notifications","sync"].contains(value),model?.unlocked==true { model?.native.settingsSection=value;model?.native.settings=true }
+        else if message.name=="skynetVault",let model,model.unlocked {
+            if value=="forget" || value=="invalidate" {
+                do {
+                    try model.forgetVaultFaceID()
+                    if value=="forget" { vaultNotice("Saved Vault Face ID removed. Your PIN is unchanged.") }
+                } catch { vaultNotice(error.localizedDescription) }
+            } else if value=="unlock" || value.hasPrefix("enroll:") {
+                guard !vaultFaceIDRunning else { return }
+                vaultFaceIDRunning = true
+                Task {
+                    defer { vaultFaceIDRunning = false }
+                    do {
+                        let enrollment = value.hasPrefix("enroll:")
+                        let secret = try await model.vaultFaceID(secret:enrollment ? String(value.dropFirst(7)) : nil)
+                        guard active,model.unlocked,UIApplication.shared.applicationState != .background else { return }
+                        if enrollment { vaultNotice("Vault Face ID enabled. You can now use Face ID or your original PIN.") }
+                        else if let secret,let webView,trusted(webView.url) {
+                            let result = try await webView.callAsyncJavaScript("return await window.skynetVaultNativeUnlock(secret)", arguments:["secret":secret], in:nil, contentWorld:.page)
+                            if (result as? Bool) != true { vaultNotice("Vault did not unlock. Use your PIN and enable Face ID again if needed.") }
+                        }
+                    } catch { vaultNotice(error.localizedDescription) }
+                }
+            }
+        }
         else if message.name=="skynetFinance",let model,model.unlocked {
             if value=="forget" {model.forgetFinanceFaceID();financeNotice("Finance Face ID removed. Your PIN is unchanged.")}
             else if value=="unlock" || value.hasPrefix("enroll:") {
@@ -264,6 +289,13 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         }
     }
 
+    private var vaultFaceIDRunning = false
+    private func vaultNotice(_ message:String) {
+        guard active,let presenter,model?.unlocked==true,UIApplication.shared.applicationState != .background else { return }
+        let alert=UIAlertController(title:"Vault Face ID",message:message,preferredStyle:.alert)
+        alert.addAction(UIAlertAction(title:"OK",style:.default))
+        presenter.present(alert,animated:true)
+    }
     private func financeNotice(_ message:String) {
         guard active,let presenter,model?.backgroundLocked==false else{return}
         let alert=UIAlertController(title:"Finance Face ID",message:message,preferredStyle:.alert)
@@ -619,7 +651,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
  #sky-life-clean-vault .app-status-dot[data-state="pending"]{background:var(--amber)}
  #sky-life-clean-vault .app-status-dot[data-state="offline"]{background:var(--red)}
  #sky-life-clean-vault #mobile-top .app-page-title{grid-column:1/-1;grid-row:2;text-align:center;font-size:18px;font-weight:650;line-height:1.3;padding:4px 0 11px;min-width:0;overflow-wrap:anywhere}
- #sky-life-clean-vault #mobile-top .mobile-theme,#sky-life-clean-vault #mobile-top .mobile-plus,#sky-life-clean-vault #mobile-top .app-logout{width:40px!important;height:44px!important;min-height:44px!important;min-width:0!important;padding:0!important;display:grid!important;place-items:center;background:transparent;border:0;border-radius:10px;color:var(--blue)}
+ #sky-life-clean-vault #mobile-top .mobile-theme,#sky-life-clean-vault #mobile-top .mobile-plus{width:40px!important;height:44px!important;min-height:44px!important;min-width:0!important;padding:0!important;display:grid!important;place-items:center;background:transparent;border:0;border-radius:10px;color:var(--blue)}
  #sky-life-clean-vault #mobile-top .mobile-plus{position:relative}
  #sky-life-clean-vault #mobile-top .mobile-theme>span{font-size:0;width:24px;height:24px;display:block;background:currentColor;-webkit-mask:var(--app-sun) center/contain no-repeat;mask:var(--app-sun) center/contain no-repeat}
  html[data-sky-theme="light"] #sky-life-clean-vault #mobile-top .mobile-theme>span{-webkit-mask-image:var(--app-moon);mask-image:var(--app-moon)}
@@ -698,7 +730,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
  #sky-life-clean-vault #mobile-top{grid-template-columns:minmax(0,1fr) 34px 34px 34px;padding-inline:8px!important}
  #sky-life-clean-vault #mobile-top .mobile-brand{font-size:12px;letter-spacing:.8px;gap:4px}
  #sky-life-clean-vault #mobile-top .mobile-brand b span{font-size:10px}
- #sky-life-clean-vault #mobile-top .mobile-theme,#sky-life-clean-vault #mobile-top .mobile-plus,#sky-life-clean-vault #mobile-top .app-logout{width:34px!important}
+ #sky-life-clean-vault #mobile-top .mobile-theme,#sky-life-clean-vault #mobile-top .mobile-plus{width:34px!important}
  #sky-life-clean-vault>main{padding-inline:10px}
  #sky-life-clean-vault .mobile-widget{padding:11px!important}
 }
@@ -854,11 +886,8 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
     if(top){
       const label=top.querySelector(".app-page-title");const wanted=titles[title]||title;if(label&&!top.querySelector(".mobile-utility")&&label.textContent!==wanted)label.textContent=wanted;
-      if(!top.querySelector(".app-logout")){
-        const lock=makeButton("",()=>root.querySelector("#sky-lock")?.click());
-        lock.className="app-logout";lock.setAttribute("aria-label","Lock and log out");lock.title="Lock and log out";
-        const icon=document.createElement("i");icon.dataset.lucide="lock";icon.setAttribute("aria-hidden","true");lock.append(icon);top.append(lock);
-      }
+      // Never recreate a workspace lock button on the native toolbar.
+      top.querySelectorAll(".app-logout").forEach(button=>button.remove());
       brandStatus(top);
     }
     const quick=root.querySelector('#mobile-overlay:not([hidden]) .mobile-sheet[aria-label="Quick add"] .mobile-menu-grid');

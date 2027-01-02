@@ -107,6 +107,61 @@ final class Workspace: ObservableObject {
         guard SecItemCopyMatching(query as CFDictionary,&result)==errSecSuccess,let data=result as? Data,let value=String(data:data,encoding:.utf8) else{throw APIError.invalidChange("Enter your finance PIN and enable Face ID first.")}
         return value
     }
+    private func vaultQuery(_ server: String) -> [String:Any] {
+        [kSecClass as String:kSecClassGenericPassword,
+         kSecAttrService as String:"net.skynetlife.ios.vault-faceid",
+         kSecAttrAccount as String:server]
+    }
+    func forgetVaultFaceID() throws {
+        let status = SecItemDelete(vaultQuery(address) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw APIError.invalidChange("Unable to remove saved vault Face ID.")
+        }
+    }
+    func vaultFaceID(secret: String? = nil) async throws -> String? {
+        guard unlocked else { throw APIError.invalidChange("Unlock SKYNET first.") }
+        let server = address
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        defer { context.invalidate() }
+        try checkFaceID(context)
+        let reason = secret == nil ? "Unlock your SKYNET Vault" : "Enable Face ID for your SKYNET Vault"
+        if let secret {
+            guard !secret.isEmpty, secret.utf8.count <= 4096 else { throw APIError.invalidData }
+            guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason:reason),
+                  unlocked, address == server, UIApplication.shared.applicationState != .background else {
+                throw APIError.invalidChange("Face ID enrollment was cancelled.")
+            }
+            guard let acl = SecAccessControlCreateWithFlags(nil,kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,.biometryCurrentSet,nil) else { throw APIError.invalidData }
+            var query = vaultQuery(server)
+            try forgetVaultFaceID()
+            query[kSecAttrAccessControl as String] = acl
+            query[kSecValueData as String] = Data(secret.utf8)
+            query[kSecAttrSynchronizable as String] = false
+            guard SecItemAdd(query as CFDictionary,nil) == errSecSuccess else { throw APIError.invalidChange("Unable to save vault Face ID. Your PIN still works.") }
+            return nil
+        }
+        // The Keychain itself enforces biometrics; do not ask twice.
+        var query = vaultQuery(server)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        context.localizedReason = reason
+        query[kSecUseAuthenticationContext as String] = context
+        let lookup = query
+        let value: String? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos:.userInitiated).async {
+                var result: CFTypeRef?
+                let status = SecItemCopyMatching(lookup as CFDictionary,&result)
+                let credential = (status == errSecSuccess ? result as? Data : nil).flatMap { String(data:$0,encoding:.utf8) }
+                continuation.resume(returning:credential)
+            }
+        }
+        guard let value else {
+            throw APIError.invalidChange("Face ID could not unlock the vault. Use your PIN; enable Face ID after a successful PIN unlock if needed.")
+        }
+        guard unlocked, address == server, UIApplication.shared.applicationState != .background else { return nil }
+        return value
+    }
     func forgetFaceID() {
         guard !busy else { return }
         guard native.load(server:address)?.queue.isEmpty != false else { status="Sync or remove queued offline changes before disabling Face ID.";return }
@@ -115,6 +170,7 @@ final class Workspace: ObservableObject {
             status = "Unable to remove Face ID. Try again."; return
         }
         forgetFinanceFaceID()
+        try? forgetVaultFaceID()
         native.clearDevice()
         faceIDEnabled = false
         UserDefaults.standard.removeObject(forKey: "skynet-ios-faceid-enrolled")
@@ -149,36 +205,11 @@ final class Workspace: ObservableObject {
     }
     // A single automatic attempt per app process. Never retry on Face ID's
     // inactive/active transition, after cancel, or after an explicit lock.
-    @Published var backgroundLocked = false
-    private var resumeInProgress = false
-    func lockForBackground() {
-        if unlocked { backgroundLocked = true; native.settings=false }
-        else if native.offline { native.clearMemory() }
-        startupFaceIDChecked=false
-    }
-    func resumeWorkspace() async {
-        guard backgroundLocked,unlocked,!resumeInProgress,faceIDEnabled else{return}
-        resumeInProgress=true;defer{resumeInProgress=false}
-        let context=LAContext();context.localizedFallbackTitle=""
-        defer{context.invalidate()}
-        do {
-            try checkFaceID(context)
-            if try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,localizedReason:"Unlock SKYNET Life") {
-                guard UIApplication.shared.applicationState != .background else{return}
-                var query=biometricQuery(address)
-                query[kSecReturnData as String]=true
-                query[kSecUseAuthenticationContext as String]=context
-                var result:CFTypeRef?
-                guard SecItemCopyMatching(query as CFDictionary,&result)==errSecSuccess else {
-                    status="Face ID enrollment changed. Return to PIN sign-in.";return
-                }
-                backgroundLocked=false
-            }
-        } catch {status=error.localizedDescription}
-    }
+    // Ordinary app switching retains the in-memory session. A cold launch
+    // creates a fresh Workspace and asks for Face ID once.
+    var backgroundLocked: Bool { false }
     private var startupFaceIDChecked = false
     func requestStartupFaceID() {
-        if backgroundLocked { Task { await resumeWorkspace() }; return }
         guard !startupFaceIDChecked else { return }
         startupFaceIDChecked = true
         guard faceIDEnabled, !unlocked, !busy else { return }
@@ -614,7 +645,7 @@ final class Workspace: ObservableObject {
     }
     private func clear() {
         native.clearMemory()
-        unlocked=false; backgroundLocked=false
+        unlocked=false
         photoSyncRequested=false;photoSyncIncludeCloud=false;photoSyncVisible=false
         session?.invalidateAndCancel()
         session=nil;endpoint=nil;appCookie=nil
@@ -645,24 +676,11 @@ struct RootView: View {
         }
         .background(Theme.bg.ignoresSafeArea())
         .onChange(of: phase, initial: true) { _, next in
-            if next == .background {model.lockForBackground()}
             if next == .active { model.requestStartupFaceID() }
         }
         .overlay {
-            if model.backgroundLocked || (phase != .active && model.unlocked) {
-                ZStack {
-                    Theme.bg.ignoresSafeArea()
-                    if phase == .active {
-                        VStack(spacing:20) {
-                            Image(systemName:"lock.shield").font(.system(size:46))
-                            Text("SKYNET Life locked").font(.title2.bold())
-                            if model.faceIDEnabled {Button("Unlock with Face ID"){Task{await model.resumeWorkspace()}}.buttonStyle(.borderedProminent)}
-                            Button("Return to PIN sign-in"){Task{await model.lock()}}.buttonStyle(.bordered)
-                            if !model.status.isEmpty {Text(model.status).font(.caption).foregroundStyle(.orange)}
-                            Text("Returning to sign-in discards any changes that have not been saved.").font(.caption).foregroundStyle(Theme.muted)
-                        }.padding(24)
-                    }
-                }.accessibilityAddTraits(.isModal)
+            if phase != .active && (model.unlocked || tools.offline) {
+                Theme.bg.ignoresSafeArea().accessibilityAddTraits(.isModal)
             }
         }
         .onContinueUserActivity(CSSearchableItemActionType) { tools.handleSpotlight($0) }

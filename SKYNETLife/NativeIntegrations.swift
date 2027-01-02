@@ -477,6 +477,6 @@ struct OfflineWorkspaceView: View {
                     }.navigationTitle("Edit offline").toolbar{ToolbarItem(placement:.cancellationAction){Button("Cancel"){editing=nil}}}
                 }
             }
-        }.overlay {if phase != .active {Theme.bg.ignoresSafeArea()}}.onChange(of:phase){_,value in if value == .background {tools.clearMemory()}}
+        }.overlay {if phase != .active {Theme.bg.ignoresSafeArea()}}
     }
 }
