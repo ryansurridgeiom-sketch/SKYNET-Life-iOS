@@ -274,6 +274,7 @@ final class Workspace: ObservableObject {
     private var photoSyncIncludeCloud = false
     private(set) var photoSyncVisible = false
     var photoWorkRequested: Bool { photoBackupEnabled || photoSyncRequested }
+    var photoWorkIsManual: Bool { photoSyncRequested }
     func requestPhotoSync(includeCloud: Bool = false) {
         guard unlocked else { return }
         photoSyncRequested=true
@@ -616,7 +617,7 @@ final class Workspace: ObservableObject {
         if openWorkspace {
             native.prepareOfflinePreference(faceIDEnabled:faceIDEnabled)
             unlocked = true
-            await native.refresh(self)
+            // Native maintenance is scheduled after the authenticated web workspace renders.
         }
     }
     func login(pin:String, enableFaceID: Bool = false) async {
@@ -636,7 +637,7 @@ final class Workspace: ObservableObject {
             }
             native.prepareOfflinePreference(faceIDEnabled:faceIDEnabled)
             unlocked = true
-            await native.refresh(self)
+            // Native maintenance is scheduled after the authenticated web workspace renders.
         }catch{
             clear();status=error.localizedDescription
         }

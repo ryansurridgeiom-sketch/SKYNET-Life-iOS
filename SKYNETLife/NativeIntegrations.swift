@@ -86,29 +86,36 @@ final class NativeIntegrations: ObservableObject {
         contactDigest=nil
         if enabled {await syncContacts(model)} else {contactStatus="Disabled. Existing SKYNET contacts retained."}
     }
+    nonisolated private static func contactSnapshotData() throws -> Data {
+        let keys:[CNKeyDescriptor]=[CNContactIdentifierKey,CNContactGivenNameKey,CNContactFamilyNameKey,CNContactOrganizationNameKey,CNContactPhoneNumbersKey,CNContactEmailAddressesKey,CNContactPostalAddressesKey,CNContactBirthdayKey].map{$0 as NSString as CNKeyDescriptor}
+        let query=CNContactFetchRequest(keysToFetch:keys)
+        var records:[[String:Any]]=[]
+        try CNContactStore().enumerateContacts(with:query) {contact,_ in
+            let name=[contact.givenName,contact.familyName].filter{!$0.isEmpty}.joined(separator:" ")
+            let title=name.isEmpty ? contact.organizationName : name
+            guard !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return}
+            let key=SHA256.hash(data:Data(contact.identifier.utf8)).map{String(format:"%02x",Int($0))}.joined()
+            var birthday=""
+            if let b=contact.birthday,let y=b.year,let m=b.month,let d=b.day,(1...9999).contains(y) {birthday=String(format:"%04d-%02d-%02d",y,m,d)}
+            let fields=["name":String(title.prefix(300)),"email":String((contact.emailAddresses.first.map{String($0.value)} ?? "").prefix(320)),"phone":String((contact.phoneNumbers.first?.value.stringValue ?? "").prefix(100)),"company":String(contact.organizationName.prefix(300)),"address":String((contact.postalAddresses.first.map{CNPostalAddressFormatter.string(from:$0.value,style:.mailingAddress)} ?? "").prefix(2000)),"notes":"","birthday":birthday]
+            records.append(["key":key,"fields":fields])
+        }
+        guard records.count<=2000 else {throw APIError.invalidChange("More than 2,000 contacts; sync paused. No deletions inferred.")}
+        records.sort{($0["key"] as? String ?? "")<($1["key"] as? String ?? "")}
+        return try JSONSerialization.data(withJSONObject:records,options:[.sortedKeys])
+    }
     func syncContacts(_ model:Workspace,force:Bool=false) async {
         loadContactPreferences(model)
         guard contactsEnabled,model.unlocked,!model.backgroundLocked,!contactRunning else{return}
         guard CNContactStore.authorizationStatus(for:.contacts) == .authorized else {contactStatus="Contacts access is not full. Sync paused; no deletion inferred.";return}
         contactRunning=true;defer{contactRunning=false}
-        let server=model.address
+        let server=model.address,generation=revision
         do {
-            let keys:[CNKeyDescriptor]=[CNContactIdentifierKey,CNContactGivenNameKey,CNContactFamilyNameKey,CNContactOrganizationNameKey,CNContactPhoneNumbersKey,CNContactEmailAddressesKey,CNContactPostalAddressesKey,CNContactBirthdayKey].map{$0 as NSString as CNKeyDescriptor}
-            let query=CNContactFetchRequest(keysToFetch:keys)
-            var records:[[String:Any]]=[]
-            try CNContactStore().enumerateContacts(with:query) {contact,_ in
-                let name=[contact.givenName,contact.familyName].filter{!$0.isEmpty}.joined(separator:" ")
-                let title=name.isEmpty ? contact.organizationName : name
-                guard !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return}
-                let key=SHA256.hash(data:Data(contact.identifier.utf8)).map{String(format:"%02x",Int($0))}.joined()
-                var birthday=""
-                if let b=contact.birthday,let y=b.year,let m=b.month,let d=b.day,(1...9999).contains(y) {birthday=String(format:"%04d-%02d-%02d",y,m,d)}
-                let fields=["name":String(title.prefix(300)),"email":String((contact.emailAddresses.first.map{String($0.value)} ?? "").prefix(320)),"phone":String((contact.phoneNumbers.first?.value.stringValue ?? "").prefix(100)),"company":String(contact.organizationName.prefix(300)),"address":String((contact.postalAddresses.first.map{CNPostalAddressFormatter.string(from:$0.value,style:.mailingAddress)} ?? "").prefix(2000)),"notes":"","birthday":birthday]
-                records.append(["key":key,"fields":fields])
-            }
-            guard records.count<=2000 else {contactStatus="More than 2,000 contacts; sync paused. No deletions inferred.";return}
-            records.sort{($0["key"] as? String ?? "")<($1["key"] as? String ?? "")}
-            let serialized=try JSONSerialization.data(withJSONObject:records,options:[.sortedKeys])
+            let serialized = try await Task.detached(priority:.utility) {
+                try Self.contactSnapshotData()
+            }.value
+            guard !Task.isCancelled,model.unlocked,model.address==server,generation==revision,contactsEnabled else{return}
+            guard let records=try JSONSerialization.jsonObject(with:serialized) as? [[String:Any]] else {throw APIError.invalidData}
             let digest=Data(SHA256.hash(data:serialized))
             guard force || digest != contactDigest else{return}
             guard CNContactStore.authorizationStatus(for:.contacts) == .authorized,model.unlocked,!model.backgroundLocked,model.address==server,contactsEnabled else{return}
@@ -116,10 +123,10 @@ final class NativeIntegrations: ObservableObject {
             let device=UserDefaults.standard.string(forKey:deviceKey) ?? UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
             UserDefaults.standard.set(device,forKey:deviceKey)
             let result=try await model.request("/api/native/contacts",payload:["device":device,"contacts":records])
-            guard model.unlocked,model.address==server,!model.backgroundLocked,contactsEnabled else{return}
+            guard !Task.isCancelled,generation==revision,model.unlocked,model.address==server,!model.backgroundLocked,contactsEnabled else{return}
             contactDigest=digest
             contactStatus="\(result["created"] as? Int ?? 0) new · \(result["updated"] as? Int ?? 0) updated · \(result["missing"] as? Int ?? 0) previously linked no longer present (kept on SKYNET) · \(result["conflicts"] as? Int ?? 0) duplicates or conflicts left unchanged."
-        } catch {contactStatus="Contact sync paused: "+error.localizedDescription}
+        } catch {if !Task.isCancelled,generation==revision {contactStatus="Contact sync paused: "+error.localizedDescription}}
     }
     func setReminderGroup(_ key:String,_ enabled:Bool) {
         if enabled{reminderDisabled.remove(key)}else{reminderDisabled.insert(key)}
@@ -280,7 +287,7 @@ final class NativeIntegrations: ObservableObject {
             let doc=try await model.request("/api/native/summary")
             let data=try JSONSerialization.data(withJSONObject:doc)
             let summary=try JSONDecoder().decode(NativeSummary.self,from:data)
-            guard generation==revision,model.unlocked,model.address==server else{return}
+            guard !Task.isCancelled,generation==revision,model.unlocked,model.address==server else{return}
             if offlineEnabled && model.faceIDEnabled {
                 let previous=load(server:server)
                 if previous == nil && FileManager.default.fileExists(atPath:file.path) {
@@ -300,6 +307,7 @@ final class NativeIntegrations: ObservableObject {
                 lastSchedule=recordData;lastReminderDay=dateKey;await schedule(summary.records)
             }
         } catch {
+            guard !Task.isCancelled,generation==revision,model.unlocked,model.address==server else{return}
             message="Native sync unavailable: "+error.localizedDescription
             if offlineEnabled {
                 if let saved=load(server:server)?.summary {

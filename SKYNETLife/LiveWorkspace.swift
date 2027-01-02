@@ -42,11 +42,11 @@ struct LiveWorkspaceView: View {
         .background(Theme.bg.ignoresSafeArea())
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .task { browser.start(model) }
-        .task(id: phase == .active && !model.backgroundLocked) {
-            guard phase == .active,!model.backgroundLocked else{return}
+        .task(id: browser.workspaceReady && phase == .active && !model.backgroundLocked) {
+            guard browser.workspaceReady,phase == .active,!model.backgroundLocked else{return}
             while !Task.isCancelled {
                 await tools.refresh(model)
-                if !model.backgroundLocked {await tools.syncContacts(model)}
+                if !Task.isCancelled && !model.backgroundLocked {await tools.syncContacts(model)}
                 browser.openNativeResult()
                 try? await Task.sleep(for:.seconds(30))
             }
@@ -54,8 +54,12 @@ struct LiveWorkspaceView: View {
         .onChange(of:tools.pendingRecord) {_,_ in browser.openNativeResult()}
         .sheet(isPresented:$tools.settings) { NativeToolsView(tools:tools).environmentObject(model) }
         .onChange(of:photoObserver.generation) {_,_ in if model.photoBackupEnabled && phase == .active && !model.backgroundLocked {model.retryPhotoBackup()}}
-        .task(id: "\(model.photoBackupEnabled)-\(phase == .active && !model.backgroundLocked)-\(model.photoBackupGeneration)") {
-            if model.photoWorkRequested && phase == .active && !model.backgroundLocked { await model.autoBackupPhotos() }
+        .task(id: "\(browser.workspaceReady)-\(model.photoBackupEnabled)-\(phase == .active && !model.backgroundLocked)-\(model.photoBackupGeneration)") {
+            guard browser.workspaceReady,model.photoWorkRequested,phase == .active,!model.backgroundLocked else{return}
+            // Routine backups yield the initial rendering/network window; explicit sync is immediate.
+            if !model.photoWorkIsManual {try? await Task.sleep(for:.seconds(2))}
+            guard !Task.isCancelled else{return}
+            await model.autoBackupPhotos()
         }
         .onChange(of: model.photoBackupStatus) { _, status in
             if model.photoSyncVisible { browser.updatePhotoSyncStatus(status) }
@@ -81,6 +85,7 @@ struct PhoneWebSurface: UIViewRepresentable {
 @MainActor
 final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
     @Published private(set) var webView: WKWebView?
+    @Published private(set) var workspaceReady = false
     @Published var error: String?
     @Published var shared: PhoneSharedFile?
     private weak var model: Workspace?
@@ -158,7 +163,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func openNativeResult() {
-        guard active, let model, model.unlocked, let webView, trusted(webView.url),
+        guard active, workspaceReady, let model, model.unlocked, let webView, trusted(webView.url),
               let key=model.native.pendingRecord,
               let data=try? JSONEncoder().encode(key),let literal=String(data:data,encoding:.utf8) else{return}
         webView.evaluateJavaScript("window.skynetNativeOpen?.("+literal+") === true") { [weak model] result,error in
@@ -167,6 +172,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         }
     }
     func retry() {
+        workspaceReady = false
         error = nil
         guard let webView, let origin else { return }
         webView.load(URLRequest(url: origin, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
@@ -190,6 +196,7 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillHideNotification, object: nil)
         active = false
+        workspaceReady = false
         labelRequest = nil
         labelPicker?.dismiss(animated: false)
         labelPicker = nil
@@ -221,6 +228,10 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard active, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), model?.backgroundLocked != true, let value=message.body as? String else { return }
+        if message.name=="skynetNativeTools",value=="workspaceReady",model?.unlocked==true {
+            if !workspaceReady {workspaceReady = true;openNativeResult()}
+            return
+        }
         if message.name=="skynetNativeTools",["settings","notifications","sync"].contains(value),model?.unlocked==true { model?.native.settingsSection=value;model?.native.settings=true }
         else if message.name=="skynetVault",let model,model.unlocked {
             if value=="forget" || value=="invalidate" {
@@ -538,6 +549,9 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        workspaceReady = false
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard active, trusted(webView.url) else { return }
         error = nil
@@ -552,10 +566,11 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     private func failed(_ failure: Error) {
         let ns = failure as NSError
         if ns.code == NSURLErrorCancelled || (ns.domain == "WebKitErrorDomain" && ns.code == 102) { return }
-        if active { error = failure.localizedDescription }
+        if active { workspaceReady = false; error = failure.localizedDescription }
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // A reload could discard a pending form: let the user decide.
+        workspaceReady = false
         error = "The website process stopped. Retry to load saved workspace data."
     }
 
@@ -789,11 +804,26 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
   // Website redrawIcons inserts SVGs into these icons. Do not also render
   // the native pseudo-element mask when the real inline SVG exists.
   style.textContent += '\n#sky-life-clean-vault.native-phone .phone-retained-actions :is([data-a="finance-privacy"],[data-a="vault-toggle"]) i[data-lucide]:has(svg)::before{content:none!important;display:none!important}';
+  style.textContent += `
+#sky-life-clean-vault#sky-life-clean-vault.native-phone #sky-content button.tile[data-a="setting-select"]{
+ display:grid!important;grid-template-columns:40px minmax(0,1fr)!important;grid-template-rows:auto auto!important;
+ align-items:center!important;justify-items:stretch!important;column-gap:10px!important;row-gap:4px!important;text-align:left!important;
+}
+#sky-life-clean-vault#sky-life-clean-vault.native-phone #sky-content button.tile[data-a="setting-select"]>.tileicon{
+ grid-column:1!important;grid-row:1/3!important;align-self:center!important;justify-self:start!important;
+}
+#sky-life-clean-vault#sky-life-clean-vault.native-phone #sky-content button.tile[data-a="setting-select"]>:is(b,.sub){
+ grid-column:2!important;display:block!important;width:100%!important;min-width:0!important;text-align:left!important;
+ justify-self:stretch!important;align-self:center!important;white-space:normal!important;overflow-wrap:anywhere!important;
+}
+#sky-life-clean-vault#sky-life-clean-vault.native-phone #sky-content button.tile[data-a="setting-select"]>b{grid-row:1!important}
+#sky-life-clean-vault#sky-life-clean-vault.native-phone #sky-content button.tile[data-a="setting-select"]>.sub{grid-row:2!important}
+`;
   document.head.append(style);
   const titles = {"Overview":"Home","Food Diary":"Food","My Tasks":"Tasks","Password Vault":"Password Vault","Project Files":"Projects · Files"};
-  let query = "", pending = false, reachable = null, checking = false;
+  let query = "", pending = false, reachable = null, checking = false, firstRenderSent = false;
   async function checkConnection(){
-    if(checking||document.hidden)return;
+    if(!firstRenderSent||checking||document.hidden)return;
     checking=true;
     const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),6000);
     try{
@@ -912,6 +942,15 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     syncWarning(top);
     if(title==="My Tasks")taskSearch();else query="";
     vaultPad();
+    // The server inserts the page heading and content only after /api/state succeeds.
+    // Let WebKit paint that first populated view before starting native maintenance.
+    if(!firstRenderSent && root.querySelector("#sky-page h1") && root.querySelector("#sky-content")){
+      firstRenderSent=true;
+      requestAnimationFrame(()=>requestAnimationFrame(()=>{
+        window.webkit?.messageHandlers?.skynetNativeTools?.postMessage("workspaceReady");
+        setTimeout(checkConnection,750);
+      }));
+    }
   }
   function schedule(){if(!pending){pending=true;requestAnimationFrame(refresh)}}
   new MutationObserver(schedule).observe(root,{childList:true,subtree:true});
@@ -934,7 +973,6 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
   window.addEventListener("offline",()=>{reachable=false;schedule()});
   document.addEventListener("visibilitychange",checkConnection);
   setInterval(checkConnection,30000);
-  checkConnection();
   schedule();
 })();
 """#
