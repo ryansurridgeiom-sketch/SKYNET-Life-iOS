@@ -142,6 +142,18 @@ final class NativeIntegrations: ObservableObject {
     @Published var message = ""
     @Published var pendingRecord: String?
     @Published var offlineEnabled = UserDefaults.standard.bool(forKey:"sky-native-offline")
+    @Published private(set) var offlineStatus = "Not prepared yet."
+    // Respect an explicit OFF setting. Existing installations which never
+    // chose a preference receive the requested offline feature on online login.
+    func prepareOfflinePreference(faceIDEnabled:Bool) {
+        guard faceIDEnabled else { return }
+        if UserDefaults.standard.object(forKey:"sky-native-offline") == nil {
+            offlineEnabled = true
+            UserDefaults.standard.set(true,forKey:"sky-native-offline")
+        }
+        if offlineEnabled {offlineStatus="Preparing protected offline copy…"}
+        else {offlineStatus="Offline mode is turned off."}
+    }
     @Published var spotlightEnabled = UserDefaults.standard.bool(forKey:"sky-native-spotlight")
     @Published var remindersEnabled = UserDefaults.standard.bool(forKey:"sky-native-reminders")
     private let center = UNUserNotificationCenter.current()
@@ -190,11 +202,13 @@ final class NativeIntegrations: ObservableObject {
         CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers:[Self.domain],completionHandler:nil)
         clearReminders()
     }
-    func offlineUnlock(server: String) {
-        guard offlineEnabled,let c=load(server:server),let summary=c.summary,
-              Date().timeIntervalSince1970-Double(summary.savedAt)<7*86400,
-              Date().timeIntervalSince1970>=Double(summary.savedAt)-600 else { message="No recent offline copy. Sign in online first.";return }
-        cache=c;offline=true;message=""
+    @discardableResult
+    func offlineUnlock(server: String) -> Bool {
+        guard offlineEnabled else { message="Offline mode is turned off. Sign in online and enable it in Settings → iPhone sync & offline.";return false }
+        guard let c=load(server:server),let summary=c.summary else {message="No protected offline copy has been saved yet. Sign in online and wait for Offline workspace to show Ready.";return false}
+        let age=Date().timeIntervalSince1970-Double(summary.savedAt)
+        guard age < 7*86400,age >= -600 else {message="The offline copy is expired or has an invalid date. Sign in online to refresh it.";return false}
+        cache=c;offline=true;message="";return true
     }
     @discardableResult
     func capture(kind:String,title:String,body:String) -> Bool {
@@ -221,7 +235,8 @@ final class NativeIntegrations: ObservableObject {
     func setOffline(_ enabled:Bool,server:String) {
         if !enabled, let c=load(server:server), !c.queue.isEmpty { message="Sync or remove queued changes before disabling offline mode.";return }
         offlineEnabled=enabled;UserDefaults.standard.set(enabled,forKey:"sky-native-offline")
-        if !enabled {try? FileManager.default.removeItem(at:file);cache=nil}
+        if !enabled {try? FileManager.default.removeItem(at:file);cache=nil;offlineStatus="Offline mode is turned off."}
+        else {offlineStatus="Preparing protected offline copy…"}
     }
     func setSpotlight(_ enabled:Bool) {
         lastIndex=nil;spotlightEnabled=enabled;UserDefaults.standard.set(enabled,forKey:"sky-native-spotlight")
@@ -266,9 +281,15 @@ final class NativeIntegrations: ObservableObject {
             let data=try JSONSerialization.data(withJSONObject:doc)
             let summary=try JSONDecoder().decode(NativeSummary.self,from:data)
             guard generation==revision,model.unlocked,model.address==server else{return}
-            if offlineEnabled {
-                var c=load(server:server) ?? NativeCache(server:server,summary:nil)
+            if offlineEnabled && model.faceIDEnabled {
+                let previous=load(server:server)
+                if previous == nil && FileManager.default.fileExists(atPath:file.path) {
+                    throw NSError(domain:"SKYNET",code:2,userInfo:[NSLocalizedDescriptionKey:"Existing offline copy cannot be read. It has been retained; reconnect and try again."])
+                }
+                var c=previous ?? NativeCache(server:server,summary:nil)
                 c.summary=summary;try save(c);cache=c
+                offlineStatus="Ready · \(summary.records.count) records · last saved "+Date(timeIntervalSince1970:Double(summary.savedAt)).formatted(date:.abbreviated,time:.shortened)
+                if message.hasPrefix("Native sync unavailable:") {message=""}
             }
             let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
             let recordData=try encoder.encode(summary.records)
@@ -278,7 +299,15 @@ final class NativeIntegrations: ObservableObject {
             if remindersEnabled,lastSchedule != recordData || lastReminderDay != dateKey {
                 lastSchedule=recordData;lastReminderDay=dateKey;await schedule(summary.records)
             }
-        } catch {message="Native sync unavailable: "+error.localizedDescription}
+        } catch {
+            message="Native sync unavailable: "+error.localizedDescription
+            if offlineEnabled {
+                if let saved=load(server:server)?.summary {
+                    let age=Date().timeIntervalSince1970-Double(saved.savedAt)
+                    offlineStatus=(age<7*86400 && age >= -600 ? "Existing copy retained · last saved " : "Copy expired · last saved ")+Date(timeIntervalSince1970:Double(saved.savedAt)).formatted(date:.abbreviated,time:.shortened)
+                } else {offlineStatus="Not ready · "+error.localizedDescription}
+            }
+        }
     }
     private func index(_ records:[NativeRecord]) {
         let items=records.filter{["tasks","notes","events","habits","projects","bookmark"].contains($0.kind)}.prefix(3000).map { r -> CSSearchableItem in
@@ -367,7 +396,9 @@ struct NativeToolsView: View {
                 if tools.settingsSection != "notifications" {
                 Section("Offline workspace") {
                     Toggle("Keep a protected offline copy",isOn:Binding(get:{tools.offlineEnabled},set:{tools.setOffline($0,server:model.address);Task{await tools.refresh(model)}})).disabled(!model.faceIDEnabled)
-                    Text("Requires enrolled Face ID. Recent tasks, notes, events, habits, projects, bookmarks, contacts, food and shopping are available for seven days (up to 500 per section, 200 notes). New tasks and notes can be queued; selected existing records can also be edited with conflict checks.").font(.caption)
+                    Text("Enabled automatically after online Face ID sign-in unless you turn it off. Requires enrolled Face ID. Recent tasks, notes, events, habits, projects, bookmarks, contacts, food and shopping are available for seven days (up to 500 per section, 200 notes). New tasks and notes can be queued; selected existing records can also be edited with conflict checks.").font(.caption)
+                    Text(tools.offlineStatus).font(.caption).foregroundStyle(Theme.muted)
+                    Button("Refresh offline copy"){Task{await tools.refresh(model)}}.disabled(!tools.offlineEnabled || !model.faceIDEnabled)
                     if let c=tools.cache {
                         Text("\(c.queue.count) queued changes")
                         ForEach(c.queue){entry in HStack{Text(entry.title);Spacer();Button("Discard",role:.destructive){tools.removeCapture(entry.op)}.buttonStyle(.borderless)}}

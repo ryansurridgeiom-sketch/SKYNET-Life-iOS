@@ -786,6 +786,9 @@ final class PhoneBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     style.textContent+='\n#sky-life-clean-vault i[data-lucide="'+name+'"]{font-size:0!important;width:18px!important;height:18px;display:inline-block!important;vertical-align:middle}#sky-life-clean-vault i[data-lucide="'+name+'"]::before{content:"";display:block;width:100%;height:100%;background:currentColor;-webkit-mask:'+mask(name)+' center/contain no-repeat;mask:'+mask(name)+' center/contain no-repeat}';
   }
   style.textContent+='\n#sky-life-clean-vault #mobile-nav [data-v="Server"] i::before,#sky-life-clean-vault .mobile-menu-grid [data-v="Server"] i::before,#sky-life-clean-vault [data-v="server-status"] .tileicon i::before{-webkit-mask-image:'+mask('server')+';mask-image:'+mask('server')+'}';
+  // Website redrawIcons inserts SVGs into these icons. Do not also render
+  // the native pseudo-element mask when the real inline SVG exists.
+  style.textContent += '\n#sky-life-clean-vault.native-phone .phone-retained-actions :is([data-a="finance-privacy"],[data-a="vault-toggle"]) i[data-lucide]:has(svg)::before{content:none!important;display:none!important}';
   document.head.append(style);
   const titles = {"Overview":"Home","Food Diary":"Food","My Tasks":"Tasks","Password Vault":"Password Vault","Project Files":"Projects · Files"};
   let query = "", pending = false, reachable = null, checking = false;

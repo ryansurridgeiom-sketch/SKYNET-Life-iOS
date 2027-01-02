@@ -236,8 +236,10 @@ final class Workspace: ObservableObject {
             }
             do {try await authenticate(pin: pin)}
             catch let err as URLError where [.notConnectedToInternet,.networkConnectionLost,.timedOut,.cannotConnectToHost,.cannotFindHost,.dnsLookupFailed].contains(err.code) {
-                clear();native.offlineUnlock(server:address);status=native.message
-                if !native.offline {throw err}
+                clear()
+                if !native.offlineUnlock(server:address) {status="Server unavailable. "+native.message}
+                else {status=""}
+                return
             }
         } catch {
             clear()
@@ -245,8 +247,9 @@ final class Workspace: ObservableObject {
         }
     }
     func unlockOffline() async {
-        guard faceIDEnabled,!busy,!unlocked,native.offlineEnabled else{return}
-        busy=true;defer{busy=false}
+        guard faceIDEnabled,!busy,!unlocked else{return}
+        guard native.offlineEnabled else {status="Offline mode is turned off or has not been prepared. Sign in online once and check Settings → iPhone sync & offline.";return}
+        busy=true;status="";defer{busy=false}
         let context=LAContext();context.localizedFallbackTitle=""
         defer{context.invalidate()}
         do {
@@ -610,7 +613,11 @@ final class Workspace: ObservableObject {
         try await request("/api/session")
         loadPhotoBackupPreference()
         await native.syncQueue(self)
-        if openWorkspace { unlocked = true }
+        if openWorkspace {
+            native.prepareOfflinePreference(faceIDEnabled:faceIDEnabled)
+            unlocked = true
+            await native.refresh(self)
+        }
     }
     func login(pin:String, enableFaceID: Bool = false) async {
         guard !busy else{return}
@@ -627,7 +634,9 @@ final class Workspace: ObservableObject {
                     faceIDEnrollmentFailed = true
                 }
             }
+            native.prepareOfflinePreference(faceIDEnabled:faceIDEnabled)
             unlocked = true
+            await native.refresh(self)
         }catch{
             clear();status=error.localizedDescription
         }
@@ -803,7 +812,8 @@ struct LoginView: View {
                             } label: {
                                 Label("Unlock with Face ID", systemImage: "faceid").frame(maxWidth: .infinity, minHeight: 44)
                             }.buttonStyle(.bordered).disabled(model.busy)
-                            if model.native.offlineEnabled { Button("Open offline copy") { Task { await model.unlockOffline() } }.disabled(model.busy) }
+                            Button("Open offline copy") { pin = ""; Task { await model.unlockOffline() } }.disabled(model.busy)
+                                .font(.footnote)
                             Button("Disable Face ID") { model.forgetFaceID(); enableFaceID = false }
                                 .font(.footnote).disabled(model.busy)
                         } else {
